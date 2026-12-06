@@ -6,7 +6,7 @@
 **/
 
 /******************************/
-var GOOTEX_CORE_VERSION   = 12;
+var GOOTEX_CORE_VERSION   = 13;
 /******************************/
 
 function getCoreVersion() {return GOOTEX_CORE_VERSION;}
@@ -351,16 +351,17 @@ function collectSubDocs(mainText, taskName) {
       imagesToFetch.forEach(function(originalName, keyName) {
         try {
           let fileFound = null;
-          if (fileIdCache[keyName]) {
+          // Prefer the live folder (newest file wins on a name clash) so a freshly
+          // uploaded image is always used, even when an older same-named file lingers.
+          if (projectIndex) fileFound = projectIndex[keyName.toLowerCase()];
+          // Fall back to a previously cached file ID only when the folder scan misses.
+          if (!fileFound && fileIdCache[keyName]) {
             try {
               fileFound = DriveApp.getFileById(fileIdCache[keyName]);
             } catch(e) {
               delete fileIdCache[keyName];
               fileIdCacheDirty = true;
             }
-          }
-          if (!fileFound && projectIndex) {
-            fileFound = projectIndex[keyName.toLowerCase()];
           }
           if (!fileFound) return;
           const fileId = fileFound.getId();
@@ -418,7 +419,12 @@ function executeTask(taskName, targetName, content, doc, opts) {
   if (taskName === 'compile') {
     const imageManifest = dependencies.__image_manifest__ || [];
     let neededImages    = [];
-    if (imageManifest.length > 0) {
+    if (opts && opts.clean_aux) {
+      // Clean rebuild (🧹): skip the delta check and resend every image, so the broom
+      // forces fresh copies onto the server, overwriting any stale cached image.
+      neededImages = imageManifest.map(function(m) { return m.filename; });
+      console.log("📷 Clean rebuild — resending all " + neededImages.length + " image(s)");
+    } else if (imageManifest.length > 0) {
       try {
         const manifestResp = UrlFetchApp.fetch(
           baseUrl + "check_cache",
@@ -1696,15 +1702,23 @@ function getZipUrl(filename) {
 
 function buildProjectIndex(folder, index) {
   if (!index) index = {};
+  // On a name collision keep the most recently updated file, so a freshly uploaded
+  // image (or .bib, etc.) wins over an older same-named file left in the folder.
+  const put = function(nameKey, f) {
+    const cur = index[nameKey];
+    if (!cur) { index[nameKey] = f; return; }
+    try { if (f.getLastUpdated() > cur.getLastUpdated()) index[nameKey] = f; }
+    catch (e) { index[nameKey] = f; }
+  };
   try {
     const files = folder.getFiles();
     while (files.hasNext()) {
       const f = files.next();
       const nameKey = f.getName().toLowerCase();
       if (f.getMimeType() === "application/vnd.google-apps.shortcut") {
-        try { index[nameKey] = DriveApp.getFileById(f.getTargetId()); } catch(e) {}
+        try { put(nameKey, DriveApp.getFileById(f.getTargetId())); } catch(e) {}
       } else {
-        index[nameKey] = f;
+        put(nameKey, f);
       }
     }
     const subs = folder.getFolders();
