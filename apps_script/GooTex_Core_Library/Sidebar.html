@@ -143,23 +143,33 @@
 
 <body>
   <div class="control-deck">
-    <button class="action-btn btn-blue" onclick="manualRefresh()"
-        title="Update content for each below tab&#10;(You may also use keystrokes: Alt [Opt] + R)">
-      <span class="btn-label">REFRESH</span>
+    <button class="action-btn btn-blue" style="flex: 0 0 30px; justify-content:center; padding:0;" onclick="manualRefresh()"
+        title="Refresh the tabs below&#10;(You may also use keystrokes: Alt [Opt] + R)">
+      <span class="btn-label" style="font-size:17px;">↻</span>
     </button>
-    <button class="action-btn btn-green" onclick="compilePdf()"
+    <button class="action-btn btn-green" style="flex: 0 0 auto; padding:0 12px;" onclick="compilePdf()"
         title="Compile LaTeX and generate PDF&#10;(You may also use keystrokes: Alt [Opt] + Enter)&#10;PDF link will appear below.&#10;Find compilation errors/warnings in 'Log'">
       <span class="btn-label">COMPILE</span>
     </button>
-    <button class="action-btn" style="background-color:#8a6d3b; flex: 0 0 28px; justify-content:center;
+    <button class="action-btn" style="background-color:#8a6d3b; flex: 0 0 30px; justify-content:center;
         padding:0;" onclick="compilePdf(true)"
         title="Clean rebuild: clear this document's cached&#10;auxiliary files (ToC, cross-refs, bibliography),&#10;then compile from scratch.&#10;Use if the ToC, refs, or layout look stale.">
       <span class="btn-label" style="font-size:16px;">🧹</span>
     </button>
-    <button class="action-btn" style="background-color:#555; flex: 0 0 28px; justify-content:center;
-        padding:0;" onclick="openTools()"
-        title="Tools&#10;Package for submission, paragraph markers,&#10;and lock / unlock the proposal.">
-      <span class="btn-label" style="font-size:16px;">⚙</span>
+    <button class="action-btn" style="background-color:#6a1b9a; flex: 0 0 30px; justify-content:center;
+        padding:0;" onclick="exportZip()"
+        title="Bundle everything in a zip file&#10;for a journal submission package.">
+      <span class="btn-label" style="font-size:16px;">📦</span>
+    </button>
+    <button class="action-btn" style="background-color:#444; flex: 0 0 30px; justify-content:center;
+        padding:0;" onclick="toggleMarkers()"
+        title="Toggle paragraph numbers in the editor&#10;(helps when tracking down errors).">
+      <span class="btn-label" style="font-size:16px;">¶</span>
+    </button>
+    <button id="lock-toggle" class="action-btn" style="background-color:#555; flex: 0 0 30px; justify-content:center;
+        padding:0; margin-left:auto;" onclick="lockToggleClick()"
+        title="Lock / unlock the proposal">
+      <span class="btn-label" style="font-size:15px;">🔓</span>
     </button>
   </div>
   <div class="filter-bar"><input type="text" id="universal-filter" class="search-box"
@@ -1201,6 +1211,7 @@
     window.onload = function() {
         fetchData();
         loadCustomSnippets();
+        initLockToggle();
         google.script.run
           .withSuccessHandler(function(key) { geminiApiKey = key || ""; })
           .dispatch('getGeminiKey');
@@ -1354,48 +1365,59 @@
       document.getElementById('worpt-preview-title').textContent = '';
     }
 
-    // ── Tools panel (gear ⚙): package, paragraph markers, lock/unlock ─────────
-    function openTools()  { document.getElementById('tools-lock-result').innerHTML = ''; document.getElementById('tools-overlay').style.display = 'flex'; }
-    function closeTools() { document.getElementById('tools-overlay').style.display = 'none'; }
+    // ── Proposal lock toggle (deck) ──────────────────────────────────────────
+    // One padlock in the top row: 🔓 when the proposal is unlocked, 🔒 when locked.
+    // Clicking performs the opposite, after a confirm. The shown state comes from a
+    // cheap doc property (gooTeX's last action), not a live Drive scan.
+    var proposalLocked = false;
 
-    function toolsLockConfirm(doLock) {
-      var accent = doLock ? '#c0392b' : '#27ae60';
-      var msg = doLock
-        ? "Lock <b>every file</b> in this proposal (the document, figures, and the Compiled folder)? Style files (.sty/.cls/.bst) stay editable. You can unlock later."
-        : "Unlock this proposal's files so they can be edited again?";
-      document.getElementById('tools-lock-result').innerHTML =
-        "<div style='border:1px solid #3a3a3a; border-radius:4px; padding:8px;'>" +
-          "<div style='margin-bottom:8px;'>" + msg + "</div>" +
-          "<button class='macro-btn' style='border-left-color:" + accent + ";' onclick='toolsRunLock(" + (doLock ? "true" : "false") + ")'>" +
-            (doLock ? "🔒 Lock now" : "🔓 Unlock now") + "</button>" +
-          "<button class='macro-btn' onclick=\"document.getElementById('tools-lock-result').innerHTML='';\">Cancel</button>" +
-        "</div>";
+    function initLockToggle() {
+      google.script.run
+        .withSuccessHandler(function(s){ proposalLocked = !!(s && s.locked); updateLockToggleUI(); })
+        .withFailureHandler(function(){ updateLockToggleUI(); })
+        .dispatch('getProposalLockState');
     }
 
-    function toolsRunLock(doLock) {
-      var box = document.getElementById('tools-lock-result');
-      box.innerHTML = "<div style='color:#e0b24f;'>⏳ " + (doLock ? "Locking" : "Unlocking") + " files…</div>";
+    function updateLockToggleUI() {
+      var btn = document.getElementById('lock-toggle');
+      if (!btn) return;
+      var span = btn.querySelector('.btn-label');
+      if (span) span.textContent = proposalLocked ? '🔒' : '🔓';
+      btn.style.backgroundColor = proposalLocked ? '#8a1f1f' : '#555';
+      btn.title = proposalLocked
+        ? "Proposal is LOCKED (read-only).\nClick to unlock it for editing."
+        : "Proposal is unlocked.\nClick to lock every file (submitted) — style files stay editable.";
+    }
+
+    function lockToggleClick() {
+      if (systemBusy) return;
+      var doLock = !proposalLocked;
+      var msg = doLock
+        ? "Lock every file in this proposal (the document, figures, and the Compiled folder)? Style files (.sty/.cls/.bst) stay editable. You can unlock later."
+        : "Unlock this proposal's files so they can be edited again?";
+      if (!confirm(msg)) return;
+      setSystemBusy(true);
+      updateStatus(doLock ? "Locking files…" : "Unlocking files…");
       google.script.run
-        .withSuccessHandler(function(r){ toolsRenderLockResult(r, doLock); })
-        .withFailureHandler(function(e){ box.innerHTML = "<div style='color:#e57373;'>⚠️ " + ((e && e.message) || "Request failed") + "</div>"; })
+        .withSuccessHandler(function(r){ onLockResult(r, doLock); })
+        .withFailureHandler(function(e){ setSystemBusy(false); updateStatus("Error: " + ((e && e.message) || "request failed")); })
         .dispatch(doLock ? 'lockProposal' : 'unlockProposal');
     }
 
-    function toolsRenderLockResult(r, doLock) {
-      var box = document.getElementById('tools-lock-result');
-      if (!r || !r.ok) { box.innerHTML = "<div style='color:#e57373;'>⚠️ " + worptEsc((r && r.error) || "Could not complete.") + "</div>"; return; }
+    function onLockResult(r, doLock) {
+      setSystemBusy(false);
+      if (!r || !r.ok) { updateStatus("⚠️ " + worptEsc((r && r.error) || "Could not complete.")); return; }
+      proposalLocked = doLock;
+      updateLockToggleUI();
       var n = r.changed.length, verbed = doLock ? "Locked" : "Unlocked";
-      var html = "<div style='color:#8bc34a;'>✅ " + verbed + " " + n + " file" + (n === 1 ? "" : "s") + ".</div>";
-      if (r.skipped && r.skipped.length)
-        html += "<div style='color:#999; margin-top:4px;'>Left " + r.skipped.length + " style file" + (r.skipped.length === 1 ? "" : "s") +
-                " editable: " + worptEsc(r.skipped.join(", ")) + "</div>";
+      var line = "✅ " + verbed + " " + n + " file" + (n === 1 ? "" : "s");
+      if (r.skipped && r.skipped.length) line += "; " + r.skipped.length + " style file" + (r.skipped.length === 1 ? "" : "s") + " left editable";
       if (r.failed && r.failed.length) {
-        html += "<div style='color:#e0b24f; margin-top:4px;'>Could not " + (doLock ? "lock" : "unlock") + " " + r.failed.length +
-                " (likely owned by someone else):</div><ul style='margin:2px 0 0; padding-left:16px; color:#e0b24f;'>";
-        r.failed.forEach(function(f){ html += "<li>" + worptEsc(f.name) + " — " + worptEsc(f.reason || "no access") + "</li>"; });
-        html += "</ul>";
+        line += "; " + r.failed.length + " could not be " + (doLock ? "locked" : "unlocked");
+        var lines = r.failed.map(function(f){ return "• " + f.name + " — " + (f.reason || "no access"); });
+        alert("Some files could not be " + (doLock ? "locked" : "unlocked") + " (likely owned by someone else):\n\n" + lines.join("\n"));
       }
-      box.innerHTML = html;
+      updateStatus(line + ".");
     }
 
   </script>
@@ -1414,40 +1436,6 @@
                 style="background:none; border:none; color:#aaa; font-size:18px; line-height:1; cursor:pointer; padding:0 4px;">×</button>
       </div>
       <div id="worpt-preview-body" style="padding:10px; overflow:auto; flex:1 1 auto;"></div>
-    </div>
-  </div>
-
-  <!-- Tools panel (gear ⚙): the less-frequent actions moved off the top deck.
-       Package and paragraph markers close the panel and report in the main
-       status bar; lock/unlock report inside the panel. Backdrop or × closes it. -->
-  <div id="tools-overlay"
-       style="display:none; position:fixed; inset:0; z-index:9999; background:rgba(0,0,0,0.78);
-              flex-direction:column; align-items:stretch; padding:10px;"
-       onclick="if(event.target===this) closeTools();">
-    <div style="background:#252526; border:1px solid #3a3a3a; border-radius:6px; max-height:100%;
-                display:flex; flex-direction:column; overflow:hidden;">
-      <div style="display:flex; align-items:center; gap:8px; padding:8px 10px; border-bottom:1px solid #3a3a3a; flex:0 0 auto;">
-        <span style="font-size:12px; color:#4fc1ff; font-weight:700; flex:1;">⚙ Tools</span>
-        <button onclick="closeTools()" title="Close"
-                style="background:none; border:none; color:#aaa; font-size:18px; line-height:1; cursor:pointer; padding:0 4px;">×</button>
-      </div>
-      <div style="padding:12px; overflow:auto; flex:1 1 auto;">
-        <button class="macro-btn" onclick="closeTools(); exportZip();"
-                title="Bundle everything in a zip file&#10;for a journal submission package.">📦 Package for submission</button>
-        <button class="macro-btn" onclick="closeTools(); toggleMarkers();"
-                title="Toggle paragraph numbers in the editor&#10;(helps when tracking down errors).">¶ Paragraph markers</button>
-        <hr style="border:none; border-top:1px solid #3a3a3a; margin:12px 0;">
-        <div style="font-size:11px; color:#888; margin-bottom:8px; line-height:1.45;">
-          Once a proposal is submitted, lock every file in its folder (the Compiled
-          folder included) so edits can't happen by accident. Style files
-          (.sty/.cls/.bst) stay editable. Reversible.
-        </div>
-        <button class="macro-btn" style="border-left-color:#c0392b;" onclick="toolsLockConfirm(true)"
-                title="Set every file in this proposal to read-only&#10;(Google Drive 'lock'). Style files stay editable.">🔒 Lock proposal (submitted)</button>
-        <button class="macro-btn" style="border-left-color:#27ae60;" onclick="toolsLockConfirm(false)"
-                title="Remove the read-only lock so this&#10;proposal's files can be edited again.">🔓 Unlock proposal</button>
-        <div id="tools-lock-result" style="margin-top:10px; font-size:11px; line-height:1.5; color:#ccc;"></div>
-      </div>
     </div>
   </div>
 

@@ -6,7 +6,7 @@
 **/
 
 /******************************/
-var GOOTEX_CORE_VERSION   = 15;
+var GOOTEX_CORE_VERSION   = 16;
 /******************************/
 
 function getCoreVersion() {return GOOTEX_CORE_VERSION;}
@@ -176,12 +176,21 @@ function _setProposalLock(readOnly) {
     var r = _driveSetReadOnly(files[i].getId(), readOnly, reason);
     if (r.ok) changed.push(name); else failed.push({ name: name, reason: r.msg });
   }
+  // Remember what we last set, so the deck toggle can show the right icon on open
+  // without re-scanning Drive. Reflects gooTeX's last action, not hand-made Drive edits.
+  try { PropertiesService.getDocumentProperties().setProperty("GOOTEX_PROPOSAL_LOCKED", readOnly ? "1" : "0"); } catch (e) {}
   return { ok: true, action: readOnly ? "lock" : "unlock", folder: root.getName(),
            total: files.length, changed: changed, skipped: skipped, failed: failed };
 }
 
 function lockProposal()   { return _setProposalLock(true);  }
 function unlockProposal() { return _setProposalLock(false); }
+
+// Cheap read (no Drive calls) of the last lock state gooTeX set, for the deck toggle.
+function getProposalLockState() {
+  var v = "0"; try { v = PropertiesService.getDocumentProperties().getProperty("GOOTEX_PROPOSAL_LOCKED") || "0"; } catch (e) {}
+  return { locked: v === "1" };
+}
 
 function taskShowAdminHelp() {
   const template = HtmlService.createTemplateFromFile('AdminHelp');
