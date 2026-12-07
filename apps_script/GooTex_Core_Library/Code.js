@@ -6,7 +6,7 @@
 **/
 
 /******************************/
-var GOOTEX_CORE_VERSION   = 13;
+var GOOTEX_CORE_VERSION   = 14;
 /******************************/
 
 function getCoreVersion() {return GOOTEX_CORE_VERSION;}
@@ -1892,7 +1892,7 @@ function worptFetchBlocks() {
     });
     if (resp.getResponseCode() !== 200) return { enabled: true, error: "Server error (HTTP " + resp.getResponseCode() + ")." };
     var d = JSON.parse(resp.getContentText());
-    if (d.status === 'ok') return { enabled: true, title: d.title || "", tables: d.tables || [], blocks: d.blocks || {}, checks: d.checks || [] };
+    if (d.status === 'ok') return { enabled: true, title: d.title || "", tables: d.tables || [], blocks: d.blocks || {}, descriptions: d.descriptions || {}, groups: d.groups || {}, checks: d.checks || [] };
     return { enabled: true, error: (d.message || "WorPT error") + (d.code ? " (" + d.code + ")" : "") };
   } catch (e) {
     return { enabled: true, error: "Couldn't reach the server: " + e.message };

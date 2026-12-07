@@ -1253,10 +1253,26 @@
                 (isFix ? '🔴' : '🟡') + " <b>" + worptEsc(c.item||'') + "</b> " + worptEsc(c.message||'') + "</div>";
       });
       html += "<div style='font-size:11px; color:#888; margin:10px 0 6px; font-weight:700; letter-spacing:1px;'>TABLES — click to insert at cursor</div>";
+      // WorPT supplies, per table, an optional short description (what it shows, whether
+      // it's anonymized, where in the proposal it goes) and an optional group label. We
+      // show a header each time the group changes and the description under the name.
+      // Both are absent until WorPT sends them, which simply leaves a flat, name-only list.
+      var descs = data.descriptions || {};
+      var groups = data.groups || {};
+      var lastGroup = null;
       (data.tables || []).forEach(function(name){
-        html += "<div class='filter-item' style='display:flex; align-items:center; gap:6px; margin-bottom:5px;'>" +
-          "<button class='macro-btn' style='flex:1; text-align:left;' onclick=\"worptInsert('" + worptEsc(name) + "')\">➕ " + worptEsc(name) + "</button>" +
-          "<a href='#' onclick=\"worptPreview('" + worptEsc(name) + "'); return false;\" style='font-size:10px; color:#4fc1ff; text-decoration:none;'>preview</a>" +
+        var g = groups[name] || "";
+        if (g && g !== lastGroup) {
+          html += "<div style='font-size:10px; color:#7fb0d0; font-weight:700; letter-spacing:1px; text-transform:uppercase; margin:12px 0 4px;'>" + worptEsc(g) + "</div>";
+          lastGroup = g;
+        }
+        var d = descs[name] || "";
+        html += "<div class='filter-item' style='margin-bottom:8px;'>" +
+          "<div style='display:flex; align-items:center; gap:6px;'>" +
+            "<button class='macro-btn' style='flex:1; text-align:left;' onclick=\"worptInsert('" + worptEsc(name) + "')\">➕ " + worptEsc(name) + "</button>" +
+            "<a href='#' onclick=\"worptPreview('" + worptEsc(name) + "'); return false;\" style='font-size:10px; color:#4fc1ff; text-decoration:none;'>preview</a>" +
+          "</div>" +
+          (d ? "<div class='caption-text' style='font-size:11px; color:#aaa; margin:2px 2px 0 4px;' onclick='this.classList.toggle(\"expanded\")'>" + worptEsc(d) + "</div>" : "") +
           "</div>";
       });
       html += "<button class='macro-btn' style='margin-top:10px;' onclick='loadWorpt()'>↻ Refresh</button>";
