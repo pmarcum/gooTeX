@@ -6,7 +6,7 @@
 **/
 
 /******************************/
-var GOOTEX_CORE_VERSION   = 14;
+var GOOTEX_CORE_VERSION   = 15;
 /******************************/
 
 function getCoreVersion() {return GOOTEX_CORE_VERSION;}
@@ -132,6 +132,56 @@ function debugConfig() {
   console.log("Credential:    " + (_CONFIG.GOOTEX_CREDENTIAL   ? "SET" : "NOT SET"));
   console.log("BibMan cred:   " + (_CONFIG.BIBMAN_CREDENTIAL   ? "SET" : "NOT SET"));
 }
+
+// ── Proposal lock (Google Drive read-only content restriction) ───────────────
+// Protect a submitted proposal from accidental edits: set every file in the
+// project folder (root + all subfolders, the Compiled folder included) to
+// read-only, skipping reusable style files (.sty/.cls/.bst). Fully reversible
+// via unlockProposal. Uses the Drive v3 REST API with the token the Core
+// already holds, so no added OAuth scope is needed.
+function _isStyleFileName(name) { return /\.(sty|cls|bst)$/i.test(name || ""); }
+
+function _collectProjectFiles(folder, out, depth) {
+  out = out || []; depth = depth || 0;
+  if (depth > 25) return out;                                         // runaway-nesting stop
+  var files = folder.getFiles();
+  while (files.hasNext()) out.push(files.next());
+  var subs = folder.getFolders();
+  while (subs.hasNext()) { var s = subs.next(); if (s.getName().charAt(0) !== ".") _collectProjectFiles(s, out, depth + 1); }
+  return out;
+}
+
+function _driveSetReadOnly(fileId, readOnly, reason) {
+  var url = "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(fileId) + "?supportsAllDrives=true&fields=id";
+  var restriction = { readOnly: !!readOnly };
+  if (readOnly && reason) restriction.reason = reason;
+  var res = UrlFetchApp.fetch(url, { method: "patch", contentType: "application/json",
+    headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() },
+    payload: JSON.stringify({ contentRestrictions: [ restriction ] }), muteHttpExceptions: true });
+  var code = res.getResponseCode();
+  if (code >= 200 && code < 300) return { ok: true };
+  var msg = ""; try { msg = (JSON.parse(res.getContentText()).error || {}).message || ""; } catch (e) {}
+  return { ok: false, msg: msg || ("HTTP " + code) };
+}
+
+function _setProposalLock(readOnly) {
+  var root = _getTrueProjectRoot();
+  if (!root) return { ok: false, error: "Could not find this proposal's folder." };
+  var files = _collectProjectFiles(root, [], 0);
+  var changed = [], skipped = [], failed = [];
+  var reason = "Locked by gooTeX — proposal submitted.";
+  for (var i = 0; i < files.length; i++) {
+    var name = files[i].getName();
+    if (_isStyleFileName(name)) { skipped.push(name); continue; }
+    var r = _driveSetReadOnly(files[i].getId(), readOnly, reason);
+    if (r.ok) changed.push(name); else failed.push({ name: name, reason: r.msg });
+  }
+  return { ok: true, action: readOnly ? "lock" : "unlock", folder: root.getName(),
+           total: files.length, changed: changed, skipped: skipped, failed: failed };
+}
+
+function lockProposal()   { return _setProposalLock(true);  }
+function unlockProposal() { return _setProposalLock(false); }
 
 function taskShowAdminHelp() {
   const template = HtmlService.createTemplateFromFile('AdminHelp');
