@@ -6,7 +6,7 @@
 **/
 
 /******************************/
-var GOOTEX_CORE_VERSION   = 18;
+var GOOTEX_CORE_VERSION   = 19;
 /******************************/
 
 function getCoreVersion() {return GOOTEX_CORE_VERSION;}
@@ -1439,7 +1439,11 @@ function taskMarkCaret() {
     if (el.getType && el.getType() === DocumentApp.ElementType.TEXT) {
       const n = el.asText().getText().length;
       if (off >= 0 && off < n) {
-        doc.setSelection(doc.newRange().addElement(el, off, off).build());
+        // Shade a short band (up to ~5 chars) starting AT the caret, so it's easy to
+        // spot. The band always starts at the caret, so its left edge marks the exact
+        // insertion point and a later insert still lands there.
+        var endIdx = Math.min(n - 1, off + 4);
+        doc.setSelection(doc.newRange().addElement(el, off, endIdx).build());
         return "MARKED";
       }
     }
