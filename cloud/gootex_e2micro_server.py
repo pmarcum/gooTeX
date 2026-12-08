@@ -32,6 +32,10 @@ RCLONE_REMOTE     = os.environ.get('RCLONE_REMOTE_NAME', 'gdrive')
 # Paths default to the service user's home so the server is portable across
 # installs (on the reference VM, ~ resolves to /home/bibman). Override via env.
 CACHE_BASE        = os.environ.get('GOOTEX_CACHE_BASE', os.path.expanduser('~/gootex_cache'))
+# A compile lock older than this is treated as leftover from an interrupted run
+# (the worker was killed before it could finish or release the lock). 7 minutes is
+# past any real compile — the Apps Script client gives up at 6.
+COMPILE_STALE_LOCK_SECONDS = 420
 PROCESSING_BASE   = os.environ.get('GOOTEX_PROCESSING_BASE', os.path.expanduser('~/gootex_processing'))
 # BibMan export endpoint (localhost, same host) and AI model — env-tunable.
 BIBMAN_URL        = os.environ.get('BIBMAN_URL', 'http://localhost:8081/api/export/bib')
@@ -268,6 +272,28 @@ def get_used_citations_from_aux(work_dir, doc_name):
 #   - last_compiled: ISO timestamp
 #   - bib_source: "user" or "bibman"
 # ==========================================
+
+# LaTeX intermediates — regenerated every compile, safe to delete. Images, the
+# merged .bib, the .tex source, worpt.sty and the last .pdf are NOT in this set.
+_AUX_INTERMEDIATE_EXTS = (".aux", ".toc", ".out", ".bbl", ".blg", ".fls",
+                          ".log", ".lof", ".lot", ".brf", ".bcf", ".run.xml",
+                          ".synctex.gz")
+
+def _discard_aux_intermediates(cache_dir):
+    """Remove the LaTeX intermediates for every job in cache_dir. Called when a
+    previous compile was cut off, so a half-written .aux can't be reused by the next
+    compile (which would otherwise die at \\begin{document})."""
+    removed = 0
+    try:
+        for fn in os.listdir(cache_dir):
+            if fn.endswith(_AUX_INTERMEDIATE_EXTS):
+                try:
+                    os.remove(os.path.join(cache_dir, fn)); removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
 
 def get_cache_dir(doc_id):
     """Returns the cache directory for a doc_id, creating it if needed."""
@@ -795,8 +821,18 @@ def handle_request():
             os.makedirs(get_cache_dir(doc_id), exist_ok=True)
             lock_path = _get_lock_path(doc_id)
             if os.path.exists(lock_path):
-                print(f"  ⚠️  Duplicate compile rejected for {doc_id[:8]}...")
-                return jsonify({"status": "busy", "log": "⏳ Compile already in progress — please wait."})
+                try: lock_age = time.time() - os.path.getmtime(lock_path)
+                except OSError: lock_age = 0
+                if lock_age < COMPILE_STALE_LOCK_SECONDS:
+                    print(f"  ⚠️  Duplicate compile rejected for {doc_id[:8]}... (lock {int(lock_age)}s old)")
+                    return jsonify({"status": "busy", "log": "⏳ Compile already in progress — please wait."})
+                # Lock is older than any real compile → the previous run was cut off
+                # (worker killed) before it could finish or release. Any .aux it left
+                # may be half-written, so clear the intermediates, then take a fresh lock.
+                print(f"  ♻️  Stale compile lock ({int(lock_age)}s) for {doc_id[:8]}... — previous run was interrupted; clearing intermediates")
+                _discard_aux_intermediates(get_cache_dir(doc_id))
+                try: os.remove(lock_path)
+                except OSError: pass
             open(lock_path, 'w').close()
         # ----------------------------------------------------------
         # STATUS
@@ -1119,6 +1155,7 @@ def handle_request():
             return wc
 
         lint_log, wc = "", "0"
+        aux_killed = False   # set if any pdflatex pass is terminated by a signal (OOM / time)
         with concurrent.futures.ThreadPoolExecutor() as executor:
             future_lint = executor.submit(run_linter, flattened_text)
             future_wc   = executor.submit(run_wc_task)
@@ -1151,6 +1188,7 @@ def handle_request():
                 print(f"  🧹 clean_aux: removed {len(_cleaned)} cached auxiliary file(s) before compile")
 
             sub = subprocess.run(cmd, cwd=cache_dir, capture_output=True, text=True, errors="replace", env=env)
+            if sub.returncode < 0: aux_killed = True   # negative = killed by signal, not a LaTeX error
 
             # ----------------------------------------------------------
             # BIBTEX / BIBMAN PASS (compile only)
@@ -1206,9 +1244,11 @@ def handle_request():
                 if bibtex_result.stdout: print(f"  🔍 bibtex stdout: {bibtex_result.stdout[:300]}")
                 if bibtex_result.stderr: print(f"  🔍 bibtex stderr: {bibtex_result.stderr[:200]}")
 
-                subprocess.run(cmd, cwd=cache_dir, capture_output=True, env=env)
+                _mid = subprocess.run(cmd, cwd=cache_dir, capture_output=True, env=env)
+                if _mid.returncode < 0: aux_killed = True
                 sub = subprocess.run(cmd, cwd=cache_dir,
                                      capture_output=True, text=True, errors="replace", env=env)
+                if sub.returncode < 0: aux_killed = True
                 print(f"  🔍 final pdflatex returncode: {sub.returncode}")
 
             lint_log, wc = future_lint.result(), future_wc.result()
@@ -1227,10 +1267,22 @@ def handle_request():
                 pass
         compiler_log = parse_latex_log(_log_src)
 
+        # A pdflatex pass was terminated by a signal (ran out of memory or time), so the
+        # .aux it was writing is likely truncated. Clear this doc's intermediates now so
+        # the NEXT compile can't reuse a half-written .aux (which otherwise dies at
+        # \begin{document}). The compile just needs to be run again.
+        if task == "compile" and aux_killed:
+            _n = _discard_aux_intermediates(cache_dir)
+            print(f"  ♻️  pdflatex terminated by signal — cleared {_n} intermediate file(s); next compile rebuilds cleanly")
+            _cut = format_log_item(job_name + ".tex", "0", "Error", "Compiler",
+                                   "The compile was cut off before it finished (it likely ran out of memory or time). "
+                                   "Its intermediate files were cleared — please compile again.")
+            compiler_log = (_cut + ("\n" + compiler_log if compiler_log else "")).strip()
+
         # Never fail silently: if a compile returned an error and produced no PDF,
         # put an explicit failure line at the top of the log so the sidebar always
         # shows a reason, even if parsing found nothing quotable.
-        if task == "compile" and sub.returncode != 0 and \
+        elif task == "compile" and sub.returncode != 0 and \
            not os.path.exists(os.path.join(cache_dir, job_name + ".pdf")):
             _fail = format_log_item(job_name + ".tex", "0", "Error", "Compiler",
                                     "Compile failed — no PDF produced. Fix the error(s) below and recompile.")
