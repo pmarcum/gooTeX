@@ -105,6 +105,20 @@
     .macro-btn { display: block; width: 100%; background: #252526; color: #d4d4d4; border: 1px solid #3c3c3c; border-left: 1px solid #0e639c; padding: 10px; margin-bottom: 6px; text-align: left; cursor: pointer; font-family: 'Consolas', monospace; font-size: 14px; transition: all 0.1s ease; }
     .macro-btn:hover { background: #3c3c3c; color: #fff; border-left: 3px solid #4fc1ff; transform: translateX(2px); }
     .macro-btn b { color: #569cd6; }
+    /* WorPT per-table settings guide (fold-open) */
+    .wset-head { font-size: 11px; color: #4fc1ff; cursor: pointer; margin: 6px 2px 2px 4px; user-select: none; }
+    .wset-head:hover { color: #7fd0ff; }
+    .wset-body { margin: 2px 2px 8px 8px; }
+    .wset-ghead { font-size: 10px; color: #7fb0d0; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; margin: 8px 0 3px; }
+    .wset-item { border-left: 2px solid #3c3c3c; padding: 2px 0 4px 8px; margin-bottom: 8px; }
+    .wset-name { font-family: 'Consolas', monospace; color: #569cd6; font-size: 12px; }
+    .wset-about { font-size: 11px; color: #aaa; margin: 2px 0; line-height: 1.4; }
+    .wset-meta { font-size: 10px; color: #888; margin: 2px 0; }
+    .wset-where { font-size: 10px; color: #8a8a8a; font-style: italic; margin: 2px 0 4px; }
+    .wset-line-row { display: flex; align-items: center; gap: 6px; }
+    .wset-line { flex: 1; font-family: 'Consolas', monospace; font-size: 11px; color: #d4d4d4; background: #1e1e1e; border: 1px solid #3c3c3c; border-radius: 3px; padding: 4px 6px; overflow-x: auto; white-space: pre; cursor: text; }
+    .wset-copy { flex: 0 0 auto; font-size: 10px; color: #fff; background: #0e639c; border: none; border-radius: 3px; padding: 4px 8px; cursor: pointer; }
+    .wset-copy:hover { background: #1177bb; }
 
     .hidden { display: none !important; }
     #status-hud { position: fixed; bottom: 0; left: 0; right: 0; background: #1e1e1e; border-top: 1px solid #333; padding: 2px 8px; font-size: 11px;
@@ -1259,6 +1273,14 @@
         html += "<div style='font-size:11px; color:" + (isFix ? '#e57373' : '#e0b24f') + "; margin-bottom:4px;'>" +
                 (isFix ? '🔴' : '🟡') + " <b>" + worptEsc(c.item||'') + "</b> " + worptEsc(c.message||'') + "</div>";
       });
+      // Preamble settings (WorPT's "worpt" list): the LaTeX settings that go once in the
+      // preamble, after \usepackage{worpt}. Shown in one fold near the top. Absent until
+      // WorPT sends them.
+      var settings = data.settings || {};
+      if (settings.worpt && settings.worpt.length) {
+        html += "<div id='wset-pre-h' class='wset-head' style='font-weight:700; letter-spacing:1px;' onclick=\"worptToggle('wset-pre','PREAMBLE SETTINGS (" + settings.worpt.length + ")')\">▸ PREAMBLE SETTINGS (" + settings.worpt.length + ")</div>" +
+                "<div id='wset-pre' class='wset-body' style='display:none;'>" + worptSettingsHtml(settings.worpt, null) + "</div>";
+      }
       html += "<div style='font-size:11px; color:#888; margin:10px 0 6px; font-weight:700; letter-spacing:1px;'>TABLES — click to insert at cursor</div>";
       // WorPT supplies, per table, an optional short description (what it shows, whether
       // it's anonymized, where in the proposal it goes) and an optional group label. We
@@ -1267,23 +1289,78 @@
       var descs = data.descriptions || {};
       var groups = data.groups || {};
       var lastGroup = null;
-      (data.tables || []).forEach(function(name){
+      (data.tables || []).forEach(function(name, idx){
         var g = groups[name] || "";
         if (g && g !== lastGroup) {
           html += "<div style='font-size:10px; color:#7fb0d0; font-weight:700; letter-spacing:1px; text-transform:uppercase; margin:12px 0 4px;'>" + worptEsc(g) + "</div>";
           lastGroup = g;
         }
         var d = descs[name] || "";
+        var st = settings[name] || [];
+        var sid = 'wset-' + idx;
+        var fold = st.length
+          ? ("<div id='" + sid + "-h' class='wset-head' onclick=\"worptToggle('" + sid + "','Settings (" + st.length + ")')\">▸ Settings (" + st.length + ")</div>" +
+             "<div id='" + sid + "' class='wset-body' style='display:none;'>" + worptSettingsHtml(st, name) + "</div>")
+          : "";
         html += "<div class='filter-item' style='margin-bottom:8px;'>" +
           "<div style='display:flex; align-items:center; gap:6px;'>" +
             "<button class='macro-btn' style='flex:1; text-align:left;' onclick=\"worptInsert('" + worptEsc(name) + "')\">➕ " + worptEsc(name) + "</button>" +
             "<a href='#' onclick=\"worptPreview('" + worptEsc(name) + "'); return false;\" style='font-size:10px; color:#4fc1ff; text-decoration:none;'>preview</a>" +
           "</div>" +
           (d ? "<div class='caption-text' style='font-size:11px; color:#aaa; margin:2px 2px 0 4px;' onclick='this.classList.toggle(\"expanded\")'>" + worptEsc(d) + "</div>" : "") +
+          fold +
           "</div>";
       });
       html += "<button class='macro-btn' style='margin-top:10px;' onclick='loadWorpt()'>↻ Refresh</button>";
       el.innerHTML = html;
+    }
+
+    // WorPT settings guide: render one list (the preamble list or a table's) grouped by
+    // its `group` heading, each setting with what it does, its default/choices, a note on
+    // where the line goes, and a copyable line. ownerName names the table for a block
+    // setting's paste note; pass null for the preamble list.
+    function worptSettingsHtml(list, ownerName) {
+      var h = "", lastG = null;
+      (list || []).forEach(function(s){
+        var g = s.group || "";
+        if (g && g !== lastG) { h += "<div class='wset-ghead'>" + worptEsc(g) + "</div>"; lastG = g; }
+        var meta = "default: " + (s['default'] ? worptEsc(s['default']) : "(empty)");
+        meta += (s.choices && s.choices.length) ? " · choices: " + s.choices.map(worptEsc).join(", ") : " · any value";
+        var where = (s.where === 'preamble')
+          ? "Paste in your preamble, after \\usepackage{worpt}."
+          : "Paste right after \\input{" + worptEsc(ownerName || "") + "} in its block.";
+        h += "<div class='wset-item'>" +
+               "<div class='wset-name'>" + worptEsc(s.name || "") + "</div>" +
+               (s.about ? "<div class='wset-about'>" + worptEsc(s.about) + "</div>" : "") +
+               "<div class='wset-meta'>" + meta + "</div>" +
+               "<div class='wset-where'>" + where + "</div>" +
+               "<div class='wset-line-row'><code class='wset-line' onclick='worptSelect(this)'>" + worptEsc(s.line || "") + "</code>" +
+                 "<button class='wset-copy' onclick='worptCopyLine(this)'>Copy</button></div>" +
+             "</div>";
+      });
+      return h || "<div style='font-size:11px; color:#888; padding:4px;'>No settings.</div>";
+    }
+
+    function worptToggle(id, label) {
+      var b = document.getElementById(id); if (!b) return;
+      var head = document.getElementById(id + '-h');
+      var open = b.style.display !== 'none';
+      b.style.display = open ? 'none' : 'block';
+      if (head) head.textContent = (open ? '▸ ' : '▾ ') + label;
+    }
+
+    function worptSelect(el) {
+      try { var r = document.createRange(); r.selectNodeContents(el); var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r); } catch (e) {}
+    }
+
+    // Copy from the sandboxed sidebar: try the async clipboard, then execCommand on a
+    // selection; if both are blocked, the line stays selected so Ctrl+C still works.
+    function worptCopyLine(btn) {
+      var code = btn.parentNode.querySelector('.wset-line'); if (!code) return;
+      var flash = function(){ btn.textContent = '✓ Copied'; setTimeout(function(){ btn.textContent = 'Copy'; }, 1000); };
+      var fallback = function(){ worptSelect(code); try { if (document.execCommand('copy')) flash(); } catch (e) {} };
+      if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(code.textContent).then(flash, fallback); }
+      else { fallback(); }
     }
 
     // (Enabling WorPT is done from GooTeX ▸ Utilities ▸ Use WorPT in this document —

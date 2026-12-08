@@ -852,8 +852,9 @@ def handle_request():
                                 'message': wdata.get('message', '')}), 200
             blocks = wdata.get('blocks', {}) or {}
             tables = [k for k in blocks.keys() if k != 'worpt']   # preserve WorPT's order; WorPT decides the ordering
-            # descriptions and groups are new, sidebar-only fields WorPT may send: a short
-            # human blurb per table and a group label (e.g. Anonymized / Not anonymized).
+            # descriptions, groups and settings are sidebar-only fields WorPT may send:
+            # a short human blurb per table, a group label (e.g. Anonymized / Not
+            # anonymized), and a per-table guide to the LaTeX settings that customize it.
             # Passed straight through; absent until WorPT adds them, which is harmless.
             return jsonify({'status': 'ok',
                             'title':  (wdata.get('work_plan', {}) or {}).get('title', ''),
@@ -861,6 +862,7 @@ def handle_request():
                             'blocks': blocks,
                             'descriptions': wdata.get('descriptions', {}) or {},
                             'groups': wdata.get('groups', {}) or {},
+                            'settings': wdata.get('settings', {}) or {},
                             'checks': wdata.get('checks', []) or []}), 200
 
         # ----------------------------------------------------------
