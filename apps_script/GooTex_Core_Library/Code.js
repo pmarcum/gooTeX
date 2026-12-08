@@ -6,7 +6,7 @@
 **/
 
 /******************************/
-var GOOTEX_CORE_VERSION   = 17;
+var GOOTEX_CORE_VERSION   = 18;
 /******************************/
 
 function getCoreVersion() {return GOOTEX_CORE_VERSION;}
@@ -1375,19 +1375,37 @@ function taskSelectionCount() {
   doc.saveAndClose();
 }
 
+// Where should an insert go? The live caret if there is one; else the start of the
+// current selection — which is also where our "find my cursor" marker sits, since that
+// marker is a selection anchored exactly at the caret. If neither, there's nothing to
+// aim at, so the caller asks the user to click in the document first.
+function _resolveInsertPosition(doc) {
+  const cursor = doc.getCursor();
+  if (cursor) return cursor;
+  const sel = doc.getSelection();
+  if (sel) {
+    const res = sel.getRangeElements();
+    if (res && res.length) {
+      const re = res[0];
+      let o = 0;
+      try { if (re.isPartial()) o = re.getStartOffset(); } catch (x) { o = 0; }
+      return doc.newPosition(re.getElement(), o);
+    }
+  }
+  return null;
+}
+
 /** ⚡ FAST INSERTION ENGINE Strips away verification layers to reduce button lag. **/
 function taskInsertTextAtCursor(text) {
   try {
     const doc = DocumentApp.getActiveDocument();
-    const cursor = doc.getCursor();
-    if (!cursor) {
-      // No caret (text is selected, or focus left the body). Don't silently dump
-      // the text at the end of the document — tell the sidebar to ask the user to
-      // click where they want it first.
+    const pos = _resolveInsertPosition(doc);
+    if (!pos) {
+      // No caret and no selection — don't silently dump at the end of the document.
       return "NO_CURSOR";
     }
-    const off = cursor.getOffset();
-    const element = cursor.insertText(text);
+    const off = pos.getOffset();
+    const element = pos.insertText(text);
     if (element) {
       // Put the caret just after the inserted text, so Docs scrolls to it and the
       // next insert continues from here. Fall back to the start of the insert if the
@@ -1401,6 +1419,32 @@ function taskInsertTextAtCursor(text) {
     console.error("Insert Error: " + e.toString());
     return "ERR";
   }
+}
+
+// "Find my cursor": when the sidebar gains focus, shade the single character at the
+// caret so the spot is visible in the page (Docs hides the blinking caret while focus
+// is in the panel). This is a selection, not a content change, so it writes nothing to
+// the document and causes no re-render. Its left edge marks the exact insertion point,
+// and because the selection is anchored at the caret, a later insert still lands there.
+// Skipped when the user already has a selection (don't stomp it) or the caret sits at a
+// spot with no character to shade (e.g. end of a line) — there the real caret is left
+// as is, which inserts correctly anyway.
+function taskMarkCaret() {
+  try {
+    const doc = DocumentApp.getActiveDocument();
+    const cursor = doc.getCursor();
+    if (!cursor) return "SKIP";
+    const el = cursor.getElement();
+    const off = cursor.getOffset();
+    if (el.getType && el.getType() === DocumentApp.ElementType.TEXT) {
+      const n = el.asText().getText().length;
+      if (off >= 0 && off < n) {
+        doc.setSelection(doc.newRange().addElement(el, off, off).build());
+        return "MARKED";
+      }
+    }
+    return "SKIP";
+  } catch (e) { return "ERR"; }
 }
 
 function clearStorage() {
@@ -2041,20 +2085,29 @@ function worptInsertTable(name, block, worptPackageLine, force) {
     var pkgNote = _worptEnsurePackage(body, worptPackageLine);
     var lines = String(block).replace(/\r/g, "").split("\n");
     if (lines.length && lines[lines.length - 1] === "") lines.pop();   // drop one trailing blank
-    // Find the paragraph the cursor sits in; insert the block right after it.
-    var cursor = doc.getCursor();
-    var idx;
-    if (cursor) {
-      var el = cursor.getElement();
-      while (el && el.getType() !== DocumentApp.ElementType.PARAGRAPH &&
-             el.getType() !== DocumentApp.ElementType.LIST_ITEM && el.getParent()) {
-        el = el.getParent();
-      }
-      idx = el ? body.getChildIndex(el) + 1 : body.getNumChildren();
-    } else {
-      idx = body.getNumChildren();
+    // Find the paragraph to insert after: the caret's, or the start of a selection
+    // (also where the "find my cursor" marker sits). Never fall back to the end of the
+    // document — if there's nothing to aim at, ask the user to click first.
+    var anchor = doc.getCursor() ? doc.getCursor().getElement() : null;
+    if (!anchor) {
+      var sel = doc.getSelection();
+      if (sel) { var res = sel.getRangeElements(); if (res && res.length) anchor = res[0].getElement(); }
     }
+    if (!anchor) return { status: "NO_CURSOR" };
+    var el = anchor;
+    while (el && el.getType() !== DocumentApp.ElementType.PARAGRAPH &&
+           el.getType() !== DocumentApp.ElementType.LIST_ITEM && el.getParent()) {
+      el = el.getParent();
+    }
+    if (!el) return { status: "NO_CURSOR" };
+    var idx = body.getChildIndex(el) + 1;
     for (var i = 0; i < lines.length; i++) { body.insertParagraph(idx + i, lines[i]); }
+    // Put the caret just after the inserted block so the next action continues there.
+    try {
+      var afterIdx = idx + lines.length;
+      var landing = (afterIdx < body.getNumChildren()) ? body.getChild(afterIdx) : body.getChild(afterIdx - 1);
+      if (landing) doc.setCursor(doc.newPosition(landing, 0));
+    } catch (e) {}
     return { status: "ok", pkgNote: pkgNote };
   } catch (e) { return { status: "error", message: e.message }; }
 }

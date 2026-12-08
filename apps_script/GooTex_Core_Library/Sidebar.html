@@ -1218,6 +1218,20 @@
          .dispatch('triggerSpotlightStyle');
     }, 60000); // 60 Seconds
 
+    // --- FIND MY CURSOR ---
+    // Each time focus enters the sidebar (you turn from the doc to the panel), ask the
+    // server to shade the character at your caret, so you can see where an insert will
+    // land — Docs hides the blinking caret while you're in the panel. It's a selection,
+    // not a content edit, so nothing is written to the document and there's no flash.
+    var _markCaretTimer = null;
+    window.addEventListener('focus', function() {
+      if (systemBusy) return;
+      if (_markCaretTimer) clearTimeout(_markCaretTimer);
+      _markCaretTimer = setTimeout(function() {
+        google.script.run.withSuccessHandler(function(){}).withFailureHandler(function(){}).dispatch('taskMarkCaret');
+      }, 120);
+    });
+
     /* OPTIONAL: Auto-Focus Sidebar on Hover */
     /* This helps capturing keys without clicking */
     window.onmouseover = function() { window.focus(); };
@@ -1374,7 +1388,9 @@
         .withSuccessHandler(function(r){
           setSystemBusy(false);
           if (!r) return;
-          if (r.status === 'duplicate') {
+          if (r.status === 'NO_CURSOR') {
+            alert("Click in your document where you want the table, then click again.");
+          } else if (r.status === 'duplicate') {
             if (confirm(r.message + "\n\nInsert another copy anyway?")) worptInsert(name, true);
           } else if (r.status === 'ok') {
             // Show a brief confirmation, then clear it so the progress bar doesn't
