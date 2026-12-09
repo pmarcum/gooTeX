@@ -212,12 +212,19 @@
     <div id="content-log" class="tab-content active">
       <div id="log-list"></div>
       <div style="margin-top:12px; padding-top:8px; border-top:1px solid #333;">
-        <div style="font-size:10px; color:#888; font-weight:700; letter-spacing:1px; margin-bottom:5px;">CHANGE TRACKING</div>
-        <button class="macro-btn" onclick="diffAction('make')"
-                title="Save a PDF to the Compiled folder with changes since your baseline&#10;marked up (added text underlined, deleted text struck through).&#10;Reflects your last compile — compile after editing first.">📝 Make change-marked PDF</button>
-        <button class="macro-btn" onclick="diffAction('baseline')"
-                title="Mark the current version as the baseline that future&#10;change-marked PDFs compare against.">📌 Set baseline = current version</button>
-        <div style="font-size:10px; color:#777; margin-top:4px; line-height:1.4;">Compares against the baseline you set (the first compiled version if none set). Saved as &lt;doc&gt;-changes.pdf. Best-effort.</div>
+        <div style="font-size:10px; color:#888; font-weight:700; letter-spacing:1px; margin-bottom:3px;">CHANGE TRACKING</div>
+        <div style="font-size:10px; color:#777; margin-bottom:6px; line-height:1.4;">Pick a <b style="color:#8bc34a;">Start</b> (and optionally a <b style="color:#4fc1ff;">Stop</b>) from your compile history, then make a change-marked PDF. Each is saved as its own file in Compiled.</div>
+        <div id="ct-selection" style="font-size:11px; color:#ccc; margin-bottom:5px;">Start: — · Stop: current version</div>
+        <div style="display:flex; gap:6px; margin-bottom:4px;">
+          <button class="macro-btn" style="flex:1; border-left-color:#8bc34a;" onclick="ctMakeDiff()"
+                  title="latexdiff between Start and Stop (or Start and the current version):&#10;added text underlined, deleted text struck through.">📝 Make change-marked PDF</button>
+          <button class="macro-btn" style="flex:0 0 auto;" onclick="ctClear()" title="Clear the Start/Stop selection">✖</button>
+        </div>
+        <div style="display:flex; align-items:center; gap:6px; margin:4px 0;">
+          <span style="font-size:10px; color:#888; font-weight:700; letter-spacing:1px; flex:1;">COMPILE HISTORY</span>
+          <button class="macro-btn" style="flex:0 0 auto; font-size:10px; padding:2px 8px;" onclick="ctLoadHistory()" title="Refresh the list of saved compiles">↻</button>
+        </div>
+        <div id="ct-history" style="max-height:220px; overflow:auto; border:1px solid #2f2f2f; border-radius:4px;"></div>
       </div>
     </div>
     <div id="content-refs" class="tab-content"><div id="ref-list"></div></div>
@@ -424,7 +431,7 @@
               updateStatus("⚠️ Server busy — please try again shortly.");
             }
           } else {
-            if (data) { render(data, true); if (data.diff_status) showDiffStatus(data.diff_status); }
+            if (data) render(data, true);
           }
         }).withFailureHandler(function(err) {
           setSystemBusy(false);
@@ -438,27 +445,84 @@
       attemptCompile(3);  // Try up to 3 times, 15 seconds apart
     }
 
-    // Change tracking (Log tab): reuse the compile flow but dispatch the change-tracking
-    // task. These are isolated from a normal compile on the server.
-    function diffAction(which) {
-      if (systemBusy) return;
-      if (which === 'baseline') {
-        if (!confirm("Set the baseline to the CURRENT version?\n\nFuture change-marked PDFs will show everything changed since this point.")) return;
-        compilePdf(false, 'taskSetBaseline', 'Setting baseline to the current version…');
-      } else {
-        compilePdf(false, 'taskMakeDiff', 'Building the change-marked PDF…');
-      }
+    // ── Change tracking (Log tab): Start/Stop picker over compile history ──────
+    var ctSnaps = [];          // [{id, ts}] newest first, from the server
+    var ctStart = null;        // {id, label}
+    var ctStop  = null;        // {id, label}  (null => compare against current version)
+
+    function ctFmt(ts, id) {
+      if (!ts) return id;
+      try { return new Date(ts).toLocaleString([], { weekday:'short', month:'short', day:'numeric', hour:'numeric', minute:'2-digit' }); }
+      catch (e) { return id; }
     }
 
-    function showDiffStatus(s) {
-      var m = {
-        'ok':              '✅ Change-marked PDF saved to the Compiled folder.',
-        'baseline_set':    '📌 Baseline set to the current version.',
-        'baseline_seeded': "📌 No baseline yet — set it to this version, then after edits a change-marked PDF will show what changed.",
-        'failed':          "⚠️ Couldn't build the change-marked PDF (latexdiff missing, or the marked-up file didn't compile). Your normal PDF is fine.",
-        'compile_failed':  '⚠️ Fix the compile first — no change-marked PDF was made.'
-      };
-      if (m[s]) updateStatus(m[s]);
+    function ctLoadHistory() {
+      var box = document.getElementById('ct-history');
+      box.innerHTML = "<div style='color:#888; font-size:11px; padding:6px;'>Loading…</div>";
+      google.script.run
+        .withSuccessHandler(function(data){ ctSnaps = (data && data.snapshots) || []; ctRenderHistory(); })
+        .withFailureHandler(function(e){ box.innerHTML = "<div style='color:#e57373; font-size:11px; padding:6px;'>" + worptEsc((e && e.message) || "Couldn't load history") + "</div>"; })
+        .dispatch('taskHistorySnapshots');
+    }
+
+    function ctRenderHistory() {
+      var box = document.getElementById('ct-history');
+      if (!ctSnaps.length) {
+        box.innerHTML = "<div style='color:#888; font-size:11px; padding:6px; line-height:1.4;'>No compiles saved yet. Compile a few times — each successful compile is saved here so you can compare versions later.</div>";
+        return;
+      }
+      var html = "";
+      ctSnaps.forEach(function(s){
+        var label = ctFmt(s.ts, s.id);
+        var isStart = ctStart && ctStart.id === s.id;
+        var isStop  = ctStop  && ctStop.id  === s.id;
+        html += "<div style='display:flex; align-items:center; gap:5px; padding:3px 5px; border-bottom:1px solid #2a2a2a;'>" +
+          "<span style='flex:1; font-size:11px; color:#ccc;'>" + worptEsc(label) +
+            (isStart ? " <b style='color:#8bc34a;'>[Start]</b>" : "") +
+            (isStop  ? " <b style='color:#4fc1ff;'>[Stop]</b>"  : "") + "</span>" +
+          "<button class='ct-pick' style='font-size:10px; padding:1px 7px; border-left-color:#8bc34a;' onclick=\"ctSet('start','" + s.id + "')\">Start</button>" +
+          "<button class='ct-pick' style='font-size:10px; padding:1px 7px; border-left-color:#4fc1ff;' onclick=\"ctSet('stop','" + s.id + "')\">Stop</button>" +
+        "</div>";
+      });
+      box.innerHTML = html;
+      ctUpdateSelection();
+    }
+
+    function ctSet(which, id) {
+      var s = null;
+      for (var i = 0; i < ctSnaps.length; i++) { if (ctSnaps[i].id === id) { s = ctSnaps[i]; break; } }
+      if (!s) return;
+      var mark = { id: s.id, label: ctFmt(s.ts, s.id) };
+      if (which === 'start') { ctStart = mark; if (ctStop && ctStop.id === id) ctStop = null; }
+      else { ctStop = (ctStop && ctStop.id === id) ? null : mark; if (ctStart && ctStart.id === id) ctStart = null; }
+      ctRenderHistory();
+    }
+
+    function ctClear() { ctStart = null; ctStop = null; ctRenderHistory(); }
+
+    function ctUpdateSelection() {
+      var el = document.getElementById('ct-selection');
+      if (!el) return;
+      el.innerHTML = "Start: <b style='color:#8bc34a;'>" + (ctStart ? worptEsc(ctStart.label) : "—") +
+                     "</b> · Stop: <b style='color:#4fc1ff;'>" + (ctStop ? worptEsc(ctStop.label) : "current version") + "</b>";
+    }
+
+    function ctMakeDiff() {
+      if (systemBusy) return;
+      if (!ctStart) { updateStatus("Pick a Start version from the history first."); return; }
+      var msg = ctStop ? ("Building the change-marked PDF (" + ctStart.label + " → " + ctStop.label + ")…")
+                       : ("Building the change-marked PDF (" + ctStart.label + " → current version)…");
+      setSystemBusy(true);
+      updateStatus(msg);
+      google.script.run
+        .withSuccessHandler(function(r){
+          setSystemBusy(false);
+          if (!r || !r.ok && r.status === 'error') { updateStatus((r && r.log) ? r.log.replace(/^[^:]*:[^:]*:[^:]*:[^:]*:/, '') : "⚠️ Could not build the change-marked PDF."); return; }
+          if (r.diff_status === 'ok') updateStatus("✅ Change-marked PDF saved to the Compiled folder.");
+          else updateStatus((r.log || "").replace(/^[^:]*:[^:]*:[^:]*:[^:]*:/, '') || "Done.");
+        })
+        .withFailureHandler(function(e){ setSystemBusy(false); updateStatus("Error: " + ((e && e.message) || "request failed")); })
+        .dispatch('taskMakeDiffRange', ctStart.id, ctStop ? ctStop.id : "");
     }
 
     function attemptOpenPdf(docName) {
@@ -1273,6 +1337,7 @@
         fetchData();
         loadCustomSnippets();
         initLockToggle();
+        ctLoadHistory();
         google.script.run
           .withSuccessHandler(function(key) { geminiApiKey = key || ""; })
           .dispatch('getGeminiKey');

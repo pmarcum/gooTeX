@@ -14,7 +14,7 @@
 from flask import Flask, request, jsonify, send_file
 from google import genai
 from functools import wraps
-import os, subprocess, json, re, time, shutil, datetime, traceback, logging, tempfile, base64, secrets
+import os, subprocess, json, re, time, shutil, datetime, traceback, logging, tempfile, base64, secrets, gzip
 import concurrent.futures
 import requests as http_requests
 
@@ -295,32 +295,81 @@ def _discard_aux_intermediates(cache_dir):
         pass
     return removed
 
-BASELINE_TEX_NAME = "_gootex_baseline.tex"   # per-doc change-tracking baseline (one per document)
+# ── Change-tracking snapshots ───────────────────────────────────────────────
+# Every successful compile saves a gzipped snapshot of the flattened .tex here, in
+# the doc's cache folder. They are the material for change-marked (diff) PDFs: the
+# author picks a Start (and optional Stop) from these and latexdiff compares them.
+# Because a snapshot is only ever saved from a SUCCESSFUL compile, every point the
+# author can pick is already known to compile.
+HISTORY_DIRNAME         = "_gootex_history"
+HISTORY_MAX_KEEP        = 100          # keep at least the last 100 compiles ...
+HISTORY_MAX_AGE_SECONDS = 36 * 3600    # ... or anything younger than 36h — the more generous.
 
-def _compiles_ok(cache_dir, flattened, env):
-    """Quick check that a version actually compiles before it is accepted as a baseline:
-    one pdflatex pass on the flattened text under a temp jobname, in the doc's cache
-    folder so cached images/.bib/.sty are found. Returns True only if pdflatex exits
-    clean and produces a PDF. Undefined refs/citations are warnings (not failures), so
-    this won't reject over those; it rejects real LaTeX errors. Isolated jobname and
-    temp files cleaned up, so the real job's files are untouched."""
-    vjob = "_gootex_verify"
-    vtex = os.path.join(cache_dir, vjob + ".tex")
+def _history_dir(cache_dir):
+    d = os.path.join(cache_dir, HISTORY_DIRNAME)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+def _save_snapshot(cache_dir, flattened):
+    """Save a gzipped snapshot named by timestamp, then prune. Best-effort."""
     try:
-        with open(vtex, "w", encoding="utf-8") as f:
+        d = _history_dir(cache_dir)
+        sid = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        path, n = os.path.join(d, sid + ".tex.gz"), 1
+        while os.path.exists(path):          # two compiles in the same second
+            path = os.path.join(d, f"{sid}-{n}.tex.gz"); n += 1
+        with gzip.open(path, "wt", encoding="utf-8") as f:
             f.write(flattened)
-        r = subprocess.run(["pdflatex", "-halt-on-error", "-interaction=nonstopmode",
-                            f"-jobname={vjob}", vtex],
-                           cwd=cache_dir, capture_output=True, env=env, timeout=240)
-        return r.returncode == 0 and os.path.exists(os.path.join(cache_dir, vjob + ".pdf"))
+        _prune_snapshots(d)
     except Exception as e:
-        print(f"  ⚠️  baseline verify compile error: {e}")
-        return False
-    finally:
-        for ext in (".aux", ".log", ".out", ".toc", ".tex", ".pdf", ".fls",
-                    ".bbl", ".blg", ".lof", ".lot"):
-            try: os.remove(os.path.join(cache_dir, vjob + ext))
-            except OSError: pass
+        print(f"  ⚠️  snapshot save failed: {e}")
+
+def _prune_snapshots(d):
+    """Keep a snapshot if it is within the last HISTORY_MAX_KEEP files OR younger than
+    HISTORY_MAX_AGE_SECONDS (the more generous); delete the rest."""
+    try:
+        files = sorted(f for f in os.listdir(d) if f.endswith(".tex.gz"))   # oldest first (name == timestamp)
+        keep_recent = set(files[-HISTORY_MAX_KEEP:])
+        now = time.time()
+        for f in files:
+            p = os.path.join(d, f)
+            if f in keep_recent:
+                continue
+            try:
+                if (now - os.path.getmtime(p)) < HISTORY_MAX_AGE_SECONDS:
+                    continue
+                os.remove(p)
+            except OSError:
+                pass
+    except Exception as e:
+        print(f"  ⚠️  snapshot prune failed: {e}")
+
+def _list_snapshots(cache_dir):
+    """[{id, ts}] newest first. ts is epoch milliseconds; the sidebar formats it in the
+    author's own time zone."""
+    d = os.path.join(cache_dir, HISTORY_DIRNAME)
+    out = []
+    try:
+        for f in sorted((x for x in os.listdir(d) if x.endswith(".tex.gz")), reverse=True):
+            sid = f[:-len(".tex.gz")]
+            try: ts = int(os.path.getmtime(os.path.join(d, f)) * 1000)
+            except OSError: ts = 0
+            out.append({"id": sid, "ts": ts})
+    except OSError:
+        pass
+    return out
+
+def _read_snapshot(cache_dir, sid):
+    """Return a snapshot's text, or None. sid is sanitized to a bare filename."""
+    safe = os.path.basename(sid or "")
+    p = os.path.join(cache_dir, HISTORY_DIRNAME, safe + ".tex.gz")
+    if not (safe and os.path.exists(p)):
+        return None
+    try:
+        with gzip.open(p, "rt", encoding="utf-8") as f:
+            return f.read()
+    except Exception:
+        return None
 
 def _build_diff_pdf(cache_dir, job_name, base_tex, cur_tex, env):
     """Best-effort change-marked PDF: latexdiff(baseline, current) -> a marked-up
@@ -899,65 +948,66 @@ def handle_request():
                 except OSError: pass
             open(lock_path, 'w').close()
         # ----------------------------------------------------------
-        # CHANGE TRACKING — set baseline / make change-marked PDF
-        # Isolated from compile: these never run the normal compile, so a normal
-        # compile and its PDF are never slowed or put at risk by the diff. They work
-        # on the current document text (sent in the request) plus the images, .bib and
-        # style files already in the doc's cache folder from earlier compiles.
+        # CHANGE TRACKING — list snapshots / make a change-marked (diff) PDF
+        # Isolated from compile: these never run the normal compile, so a normal compile
+        # and its PDF are never slowed or put at risk. make_diff compares two saved
+        # snapshots (or a snapshot vs the current text) using the images, .bib and style
+        # files already cached from earlier compiles.
         # ----------------------------------------------------------
-        if task in ("set_baseline", "make_diff"):
+        if task == "history_list":
+            return jsonify({"status": "success",
+                            "snapshots": _list_snapshots(get_cache_dir(doc_id))}), 200
+
+        if task == "make_diff":
             cache_dir = get_cache_dir(doc_id)
             job_name  = os.path.splitext(data.get("main_name") or "main.tex")[0]
-            flattened = flatten_tex_image_paths(data.get("main_text", "") or "")
-            if extract_bibman_library(flattened):
-                flattened = strip_bibman_prefix(flattened)
-            base_tex = os.path.join(cache_dir, BASELINE_TEX_NAME)
-
-            _reject_log = format_log_item("Baseline", "0", "Error", "Change tracking",
-                "This version has a LaTeX error (or a newly added figure/reference isn't cached yet), "
-                "so it was NOT set as the baseline — your previous baseline is unchanged. Compile it "
-                "normally first, fix any errors, then set the baseline again.")
-
-            if task == "set_baseline":
-                # Only accept a version that actually compiles, so you can never set a
-                # broken baseline and discover it much later when a good version is gone.
-                if not _compiles_ok(cache_dir, flattened, os.environ.copy()):
-                    return jsonify({"status": "error", "diff_status": "baseline_rejected",
-                                    "log": _reject_log}), 200
-                try:
-                    with open(base_tex, "w", encoding="utf-8") as f: f.write(flattened)
-                    return jsonify({"status": "success", "diff_status": "baseline_set",
-                                    "log": "📌 Baseline set to the current version."}), 200
-                except Exception as e:
-                    return jsonify({"status": "error", "log": f"Could not set baseline: {e}"}), 200
-
-            # task == "make_diff"
-            if not os.path.exists(base_tex):
-                # Seeding the first baseline: hold it to the same bar — must compile.
-                if not _compiles_ok(cache_dir, flattened, os.environ.copy()):
-                    return jsonify({"status": "error", "diff_status": "baseline_rejected",
-                                    "log": _reject_log}), 200
-                try:
-                    with open(base_tex, "w", encoding="utf-8") as f: f.write(flattened)
-                except Exception: pass
-                return jsonify({"status": "success", "diff_status": "baseline_seeded",
-                                "log": "📌 No baseline yet — set it to the current version. Edit, then make a change-marked PDF to see what changed."}), 200
-            cur_tmp = os.path.join(cache_dir, "_gootex_current.tex")
+            start_id  = data.get("start_id")
+            stop_id   = data.get("stop_id") or ""   # empty => compare against the current version
+            if not start_id:
+                return jsonify({"status": "error", "diff_status": "failed",
+                    "log": format_log_item("Change tracking", "0", "Error", "Change tracking",
+                        "Pick a Start version from the history first.")}), 200
+            base_txt = _read_snapshot(cache_dir, start_id)
+            if base_txt is None:
+                return jsonify({"status": "error", "diff_status": "failed",
+                    "log": format_log_item("Change tracking", "0", "Error", "Change tracking",
+                        "The Start version is no longer in history (it aged out). Pick another start point.")}), 200
+            if stop_id:
+                # Two fixed points: the earlier one is the baseline so additions/deletions read correctly.
+                a, b = sorted([start_id, stop_id])
+                base_txt = _read_snapshot(cache_dir, a)
+                to_txt   = _read_snapshot(cache_dir, b)
+                if base_txt is None or to_txt is None:
+                    return jsonify({"status": "error", "diff_status": "failed",
+                        "log": format_log_item("Change tracking", "0", "Error", "Change tracking",
+                            "One of the chosen versions is no longer in history (it aged out). Pick another point.")}), 200
+                start_tag, to_tag = a, b
+            else:
+                to_txt = flatten_tex_image_paths(data.get("main_text", "") or "")
+                if extract_bibman_library(to_txt):
+                    to_txt = strip_bibman_prefix(to_txt)
+                start_tag = start_id
+                to_tag    = "present-" + time.strftime("%Y%m%d-%H%M%S", time.localtime())
+            base_tmp = os.path.join(cache_dir, "_gootex_base.tex")
+            cur_tmp  = os.path.join(cache_dir, "_gootex_cur.tex")
             b64, dstatus = None, "failed"
             try:
-                with open(cur_tmp, "w", encoding="utf-8") as f: f.write(flattened)
-                b64, dstatus = _build_diff_pdf(cache_dir, job_name, base_tex, cur_tmp, os.environ.copy())
+                with open(base_tmp, "w", encoding="utf-8") as f: f.write(base_txt)
+                with open(cur_tmp, "w", encoding="utf-8") as f: f.write(to_txt)
+                b64, dstatus = _build_diff_pdf(cache_dir, job_name, base_tmp, cur_tmp, os.environ.copy())
             except Exception as e:
                 print(f"  ⚠️  make_diff failed: {e}")
             finally:
-                try: os.remove(cur_tmp)
-                except OSError: pass
-            resp = {"status": "success" if b64 else "error", "diff_status": dstatus,
-                    "log": ("✅ Change-marked PDF saved to the Compiled folder."
-                            if b64 else "⚠️ Could not build the change-marked PDF — latexdiff may be missing, or the marked-up file didn't compile. Your normal PDF is unaffected.")}
+                for t in (base_tmp, cur_tmp):
+                    try: os.remove(t)
+                    except OSError: pass
+            resp = {"status": "success" if b64 else "error", "diff_status": dstatus}
             if b64:
                 resp["diff_pdf_base64"]   = b64
-                resp["diff_pdf_filename"] = job_name + "-changes.pdf"
+                resp["diff_pdf_filename"] = f"{job_name}-diff-{start_tag}__{to_tag}.pdf"
+                resp["log"] = "✅ Change-marked PDF saved to the Compiled folder."
+            else:
+                resp["log"] = "⚠️ Could not build the change-marked PDF — latexdiff may be missing, or the marked-up file didn't compile. Your other PDFs are unaffected."
             return jsonify(resp), 200
         # ----------------------------------------------------------
         # STATUS
@@ -1559,15 +1609,16 @@ def handle_request():
                 except Exception as e:
                     print(f"  ⚠️  Tex read failed for {fname}: {e}")
 
-        # Auto-seed the change-tracking baseline from the first successful compile, so
-        # it defaults to the first version produced. Later compiles never touch it; only
-        # an explicit "set baseline" changes it. The diff itself is never run as part of
-        # a compile, so a normal compile and its PDF are never slowed or endangered.
+        # Save a change-tracking snapshot of every SUCCESSFUL compile, so the author can
+        # later pick any past compiled version to diff against. Only successful compiles
+        # are saved, so every point they can pick is known to compile. Best-effort and
+        # isolated — it never affects the normal compile or its PDF.
         if task == "compile" and sub.returncode == 0:
-            _base_tex = os.path.join(cache_dir, BASELINE_TEX_NAME)
-            if not os.path.exists(_base_tex):
-                try: shutil.copy2(os.path.join(cache_dir, job_name + ".tex"), _base_tex)
-                except OSError: pass
+            try:
+                with open(os.path.join(cache_dir, job_name + ".tex"), "r", encoding="utf-8", errors="ignore") as _sf:
+                    _save_snapshot(cache_dir, _sf.read())
+            except OSError:
+                pass
 
         response_data = {
             "status":     "success" if sub.returncode == 0 else "error",

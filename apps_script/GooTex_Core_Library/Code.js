@@ -6,7 +6,7 @@
 **/
 
 /******************************/
-var GOOTEX_CORE_VERSION   = 20;
+var GOOTEX_CORE_VERSION   = 21;
 /******************************/
 
 function getCoreVersion() {return GOOTEX_CORE_VERSION;}
@@ -285,21 +285,22 @@ function taskShowHelp() {
 function taskCleanRebuild() { return taskCompile({ clean_aux: true }); }
 
 /** Change tracking (sidebar Log tab) — isolated from compile so a normal compile is never
- *  slowed or put at risk. taskMakeDiff asks the server for a change-marked PDF (latexdiff
- *  of the baseline vs the current document) written to the Compiled folder. taskSetBaseline
- *  marks the current version as the baseline future change-marked PDFs compare against.
- *  Both work on the current document text plus the images/.bib/.sty already cached from
- *  earlier compiles, so compile at least once first. */
-function taskMakeDiff()    { return _taskChangeTracking('make_diff'); }
-function taskSetBaseline() { return _taskChangeTracking('set_baseline'); }
-function _taskChangeTracking(taskName) {
+ *  slowed or put at risk. taskHistorySnapshots lists the saved compile snapshots (newest
+ *  first) for the Start/Stop picker. taskMakeDiffRange asks the server for a change-marked
+ *  PDF (latexdiff) between the chosen Start and Stop snapshots — or Start vs the current
+ *  document when no Stop is given — written to the Compiled folder as its own file. */
+function taskHistorySnapshots() { return _taskChangeTracking('history_list', null); }
+function taskMakeDiffRange(startId, stopId) {
+  return _taskChangeTracking('make_diff', { start_id: startId || "", stop_id: stopId || "" });
+}
+function _taskChangeTracking(taskName, extra) {
   const lock = LockService.getDocumentLock();
   try { lock.waitLock(60000); } catch (e) { return { status: "error", log: "⚠️ System Busy." }; }
   try {
     const doc = DocumentApp.getActiveDocument();
     if (!_CONFIG.GOOTEX_SERVER_URL) return { status: "error", log: "❌ SERVER URL MISSING — check Config.gs" };
     const text = getCleanText(doc.getId());
-    const result = executeTask(taskName, doc.getName(), text, doc, null);
+    const result = executeTask(taskName, doc.getName(), text, doc, extra || null);
     if (result) result.doc_name = doc.getName();
     return result;
   } finally { try { lock.releaseLock(); } catch (e) {} }
@@ -559,6 +560,7 @@ function executeTask(taskName, targetName, content, doc, opts) {
     "full_path": calculatedPath,
     "sub_docs":  subDocs
   };
+  if (opts) { Object.keys(opts).forEach(function(k) { payload[k] = opts[k]; }); }  // e.g. start_id/stop_id for make_diff
   try {
     const response = UrlFetchApp.fetch(baseUrl, {
       "method":             "post",
