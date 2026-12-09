@@ -297,6 +297,31 @@ def _discard_aux_intermediates(cache_dir):
 
 BASELINE_TEX_NAME = "_gootex_baseline.tex"   # per-doc change-tracking baseline (one per document)
 
+def _compiles_ok(cache_dir, flattened, env):
+    """Quick check that a version actually compiles before it is accepted as a baseline:
+    one pdflatex pass on the flattened text under a temp jobname, in the doc's cache
+    folder so cached images/.bib/.sty are found. Returns True only if pdflatex exits
+    clean and produces a PDF. Undefined refs/citations are warnings (not failures), so
+    this won't reject over those; it rejects real LaTeX errors. Isolated jobname and
+    temp files cleaned up, so the real job's files are untouched."""
+    vjob = "_gootex_verify"
+    vtex = os.path.join(cache_dir, vjob + ".tex")
+    try:
+        with open(vtex, "w", encoding="utf-8") as f:
+            f.write(flattened)
+        r = subprocess.run(["pdflatex", "-halt-on-error", "-interaction=nonstopmode",
+                            f"-jobname={vjob}", vtex],
+                           cwd=cache_dir, capture_output=True, env=env, timeout=240)
+        return r.returncode == 0 and os.path.exists(os.path.join(cache_dir, vjob + ".pdf"))
+    except Exception as e:
+        print(f"  ⚠️  baseline verify compile error: {e}")
+        return False
+    finally:
+        for ext in (".aux", ".log", ".out", ".toc", ".tex", ".pdf", ".fls",
+                    ".bbl", ".blg", ".lof", ".lot"):
+            try: os.remove(os.path.join(cache_dir, vjob + ext))
+            except OSError: pass
+
 def _build_diff_pdf(cache_dir, job_name, base_tex, cur_tex, env):
     """Best-effort change-marked PDF: latexdiff(baseline, current) -> a marked-up
     .tex, compiled to a PDF with additions/deletions shown. Returns
@@ -888,7 +913,17 @@ def handle_request():
                 flattened = strip_bibman_prefix(flattened)
             base_tex = os.path.join(cache_dir, BASELINE_TEX_NAME)
 
+            _reject_log = format_log_item("Baseline", "0", "Error", "Change tracking",
+                "This version has a LaTeX error (or a newly added figure/reference isn't cached yet), "
+                "so it was NOT set as the baseline — your previous baseline is unchanged. Compile it "
+                "normally first, fix any errors, then set the baseline again.")
+
             if task == "set_baseline":
+                # Only accept a version that actually compiles, so you can never set a
+                # broken baseline and discover it much later when a good version is gone.
+                if not _compiles_ok(cache_dir, flattened, os.environ.copy()):
+                    return jsonify({"status": "error", "diff_status": "baseline_rejected",
+                                    "log": _reject_log}), 200
                 try:
                     with open(base_tex, "w", encoding="utf-8") as f: f.write(flattened)
                     return jsonify({"status": "success", "diff_status": "baseline_set",
@@ -898,6 +933,10 @@ def handle_request():
 
             # task == "make_diff"
             if not os.path.exists(base_tex):
+                # Seeding the first baseline: hold it to the same bar — must compile.
+                if not _compiles_ok(cache_dir, flattened, os.environ.copy()):
+                    return jsonify({"status": "error", "diff_status": "baseline_rejected",
+                                    "log": _reject_log}), 200
                 try:
                     with open(base_tex, "w", encoding="utf-8") as f: f.write(flattened)
                 except Exception: pass
