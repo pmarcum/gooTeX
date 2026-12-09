@@ -6,7 +6,7 @@
 **/
 
 /******************************/
-var GOOTEX_CORE_VERSION   = 19;
+var GOOTEX_CORE_VERSION   = 20;
 /******************************/
 
 function getCoreVersion() {return GOOTEX_CORE_VERSION;}
@@ -283,6 +283,27 @@ function taskShowHelp() {
 /** 🧹 Clean rebuild — clear this document's cached aux files, then compile fresh.
  *  Called from the sidebar 🧹 button via dispatch('taskCleanRebuild'). */
 function taskCleanRebuild() { return taskCompile({ clean_aux: true }); }
+
+/** Change tracking (sidebar Log tab) — isolated from compile so a normal compile is never
+ *  slowed or put at risk. taskMakeDiff asks the server for a change-marked PDF (latexdiff
+ *  of the baseline vs the current document) written to the Compiled folder. taskSetBaseline
+ *  marks the current version as the baseline future change-marked PDFs compare against.
+ *  Both work on the current document text plus the images/.bib/.sty already cached from
+ *  earlier compiles, so compile at least once first. */
+function taskMakeDiff()    { return _taskChangeTracking('make_diff'); }
+function taskSetBaseline() { return _taskChangeTracking('set_baseline'); }
+function _taskChangeTracking(taskName) {
+  const lock = LockService.getDocumentLock();
+  try { lock.waitLock(60000); } catch (e) { return { status: "error", log: "⚠️ System Busy." }; }
+  try {
+    const doc = DocumentApp.getActiveDocument();
+    if (!_CONFIG.GOOTEX_SERVER_URL) return { status: "error", log: "❌ SERVER URL MISSING — check Config.gs" };
+    const text = getCleanText(doc.getId());
+    const result = executeTask(taskName, doc.getName(), text, doc, null);
+    if (result) result.doc_name = doc.getName();
+    return result;
+  } finally { try { lock.releaseLock(); } catch (e) {} }
+}
 
 /** 🚀 v1.0 MASTER COMPILE */
 function taskCompile(opts) {
@@ -609,6 +630,27 @@ function processResponse(res, taskName, doc) {
       delete result.pdf_base64;
     } catch(e) {
       console.warn("⚠️ PDF write failed: " + e.message);
+    }
+  }
+  // ── Write change-marked (diff) PDF to Drive ───────────────
+  if (result.diff_pdf_base64 && result.diff_pdf_filename) {
+    try {
+      const diffBytes = Utilities.base64Decode(result.diff_pdf_base64);
+      const diffBlob  = Utilities.newBlob(diffBytes, 'application/pdf', result.diff_pdf_filename);
+      const parent    = DriveApp.getFileById(doc.getId()).getParents().next();
+      const existing  = parent.getFoldersByName("Compiled");
+      const compiledFolder = existing.hasNext() ? existing.next() : parent.createFolder("Compiled");
+      const existingDiffs = compiledFolder.getFilesByName(result.diff_pdf_filename);
+      if (existingDiffs.hasNext()) {
+        Drive.Files.update({}, existingDiffs.next().getId(), diffBlob);
+        console.log("✅ Change-marked PDF overwritten: " + result.diff_pdf_filename);
+      } else {
+        compiledFolder.createFile(diffBlob);
+        console.log("✅ Change-marked PDF created: " + result.diff_pdf_filename);
+      }
+      delete result.diff_pdf_base64;
+    } catch(e) {
+      console.warn("⚠️ Diff PDF write failed: " + e.message);
     }
   }
   // ── Write .log to Drive (always, even on error) ───────────

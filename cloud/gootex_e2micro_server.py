@@ -295,6 +295,45 @@ def _discard_aux_intermediates(cache_dir):
         pass
     return removed
 
+BASELINE_TEX_NAME = "_gootex_baseline.tex"   # per-doc change-tracking baseline (one per document)
+
+def _build_diff_pdf(cache_dir, job_name, base_tex, cur_tex, env):
+    """Best-effort change-marked PDF: latexdiff(baseline, current) -> a marked-up
+    .tex, compiled to a PDF with additions/deletions shown. Returns
+    (pdf_b64_or_None, status) and never raises — a failure here must never affect
+    the normal compile or its PDF. Compiled under its own jobname so the real
+    job's files are untouched, and its own temp files are cleaned up after."""
+    diff_job = "_gootex_diff"
+    diff_tex = os.path.join(cache_dir, diff_job + ".tex")
+    try:
+        ld = subprocess.run(["latexdiff", base_tex, cur_tex],
+                            cwd=cache_dir, capture_output=True, text=True,
+                            errors="replace", timeout=120)
+        if ld.returncode != 0 or not (ld.stdout or "").strip():
+            print(f"  ⚠️  latexdiff failed (rc={ld.returncode}): {(ld.stderr or '')[:200]}")
+            return None, "failed"
+        with open(diff_tex, "w", encoding="utf-8") as f:
+            f.write(ld.stdout)
+        cmd = ["pdflatex", "-halt-on-error", "-interaction=nonstopmode",
+               f"-jobname={diff_job}", diff_tex]
+        subprocess.run(cmd, cwd=cache_dir, capture_output=True, env=env, timeout=240)
+        r2 = subprocess.run(cmd, cwd=cache_dir, capture_output=True, env=env, timeout=240)
+        diff_pdf = os.path.join(cache_dir, diff_job + ".pdf")
+        if r2.returncode == 0 and os.path.exists(diff_pdf):
+            with open(diff_pdf, "rb") as f:
+                return base64.b64encode(f.read()).decode("utf-8"), "ok"
+        print(f"  ⚠️  diff compile failed (rc={r2.returncode})")
+        return None, "failed"
+    except subprocess.TimeoutExpired:
+        print("  ⚠️  diff step timed out"); return None, "failed"
+    except Exception as e:
+        print(f"  ⚠️  diff step error: {e}"); return None, "failed"
+    finally:
+        for ext in (".aux", ".log", ".out", ".toc", ".tex", ".pdf", ".fls",
+                    ".bbl", ".blg", ".lof", ".lot"):
+            try: os.remove(os.path.join(cache_dir, diff_job + ext))
+            except OSError: pass
+
 def get_cache_dir(doc_id):
     """Returns the cache directory for a doc_id, creating it if needed."""
     cache_dir = os.path.join(CACHE_BASE, doc_id)
@@ -834,6 +873,53 @@ def handle_request():
                 try: os.remove(lock_path)
                 except OSError: pass
             open(lock_path, 'w').close()
+        # ----------------------------------------------------------
+        # CHANGE TRACKING — set baseline / make change-marked PDF
+        # Isolated from compile: these never run the normal compile, so a normal
+        # compile and its PDF are never slowed or put at risk by the diff. They work
+        # on the current document text (sent in the request) plus the images, .bib and
+        # style files already in the doc's cache folder from earlier compiles.
+        # ----------------------------------------------------------
+        if task in ("set_baseline", "make_diff"):
+            cache_dir = get_cache_dir(doc_id)
+            job_name  = os.path.splitext(data.get("main_name") or "main.tex")[0]
+            flattened = flatten_tex_image_paths(data.get("main_text", "") or "")
+            if extract_bibman_library(flattened):
+                flattened = strip_bibman_prefix(flattened)
+            base_tex = os.path.join(cache_dir, BASELINE_TEX_NAME)
+
+            if task == "set_baseline":
+                try:
+                    with open(base_tex, "w", encoding="utf-8") as f: f.write(flattened)
+                    return jsonify({"status": "success", "diff_status": "baseline_set",
+                                    "log": "📌 Baseline set to the current version."}), 200
+                except Exception as e:
+                    return jsonify({"status": "error", "log": f"Could not set baseline: {e}"}), 200
+
+            # task == "make_diff"
+            if not os.path.exists(base_tex):
+                try:
+                    with open(base_tex, "w", encoding="utf-8") as f: f.write(flattened)
+                except Exception: pass
+                return jsonify({"status": "success", "diff_status": "baseline_seeded",
+                                "log": "📌 No baseline yet — set it to the current version. Edit, then make a change-marked PDF to see what changed."}), 200
+            cur_tmp = os.path.join(cache_dir, "_gootex_current.tex")
+            b64, dstatus = None, "failed"
+            try:
+                with open(cur_tmp, "w", encoding="utf-8") as f: f.write(flattened)
+                b64, dstatus = _build_diff_pdf(cache_dir, job_name, base_tex, cur_tmp, os.environ.copy())
+            except Exception as e:
+                print(f"  ⚠️  make_diff failed: {e}")
+            finally:
+                try: os.remove(cur_tmp)
+                except OSError: pass
+            resp = {"status": "success" if b64 else "error", "diff_status": dstatus,
+                    "log": ("✅ Change-marked PDF saved to the Compiled folder."
+                            if b64 else "⚠️ Could not build the change-marked PDF — latexdiff may be missing, or the marked-up file didn't compile. Your normal PDF is unaffected.")}
+            if b64:
+                resp["diff_pdf_base64"]   = b64
+                resp["diff_pdf_filename"] = job_name + "-changes.pdf"
+            return jsonify(resp), 200
         # ----------------------------------------------------------
         # STATUS
         # ----------------------------------------------------------
@@ -1433,6 +1519,16 @@ def handle_request():
                     print(f"  📄  Tex queued for Drive: {fname}")
                 except Exception as e:
                     print(f"  ⚠️  Tex read failed for {fname}: {e}")
+
+        # Auto-seed the change-tracking baseline from the first successful compile, so
+        # it defaults to the first version produced. Later compiles never touch it; only
+        # an explicit "set baseline" changes it. The diff itself is never run as part of
+        # a compile, so a normal compile and its PDF are never slowed or endangered.
+        if task == "compile" and sub.returncode == 0:
+            _base_tex = os.path.join(cache_dir, BASELINE_TEX_NAME)
+            if not os.path.exists(_base_tex):
+                try: shutil.copy2(os.path.join(cache_dir, job_name + ".tex"), _base_tex)
+                except OSError: pass
 
         response_data = {
             "status":     "success" if sub.returncode == 0 else "error",
