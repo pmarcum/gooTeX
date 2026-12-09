@@ -6,7 +6,7 @@
 **/
 
 /******************************/
-var GOOTEX_CORE_VERSION   = 21;
+var GOOTEX_CORE_VERSION   = 22;
 /******************************/
 
 function getCoreVersion() {return GOOTEX_CORE_VERSION;}
