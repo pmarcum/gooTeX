@@ -408,6 +408,124 @@ def _build_diff_pdf(cache_dir, job_name, base_tex, cur_tex, env):
             try: os.remove(os.path.join(cache_dir, diff_job + ext))
             except OSError: pass
 
+# ==========================================
+# 🎨  SHARED STYLE LIBRARY
+# A group-wide set of .sty masters kept on the VM, OUTSIDE the git repo and the
+# per-doc cache, so a deploy (git pull + restart) never touches them. The compile
+# path does NOT read these: a project compiles against its own local copy (a Google
+# Doc named <style>.sty in the project folder), which gooTeX already picks up. These
+# masters are only served for "add a copy to my folder" and edited through the
+# sidebar. Every save snapshots the previous version first, so a bad edit rolls back.
+# A whole SUITE is supported — any number of named .sty masters live side by side.
+# ==========================================
+SHARED_STYLES_BASE     = os.environ.get('GOOTEX_SHARED_STYLES_BASE',
+                                        os.path.expanduser('~/gootex_shared_styles'))
+SHARED_STYLE_STEM_RE   = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')  # base name, no extension
+SHARED_STYLE_MAX_BYTES = 512 * 1024    # a .sty this large is almost certainly a mistake
+SHARED_STYLE_SNAP_KEEP = 100           # versions kept per style; older ones are pruned
+SHARED_SNAP_DIRNAME    = "_snapshots"
+
+def _safe_style_name(raw):
+    """Return a safe '<stem>.sty' filename, or None if the name is not allowed.
+    Accepts a name with or without a trailing .sty; the stem must be letters, digits,
+    hyphen or underscore (no paths, spaces or other dots)."""
+    stem = str(raw or "").strip()
+    if "/" in stem or "\\" in stem or ".." in stem:   # no path parts at all
+        return None
+    stem = os.path.basename(stem)
+    if stem.lower().endswith(".sty"):
+        stem = stem[:-4]
+    if not SHARED_STYLE_STEM_RE.match(stem):
+        return None
+    return stem + ".sty"
+
+def _shared_styles_dir():
+    os.makedirs(SHARED_STYLES_BASE, exist_ok=True)
+    return SHARED_STYLES_BASE
+
+def _shared_snap_dir(safe_name):
+    d = os.path.join(_shared_styles_dir(), SHARED_SNAP_DIRNAME, safe_name)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+def _list_shared_styles():
+    """[{name, size, modified}] for every master .sty, newest first. modified is epoch ms."""
+    out = []
+    try:
+        base = _shared_styles_dir()
+        for fn in os.listdir(base):
+            if not fn.lower().endswith(".sty"):
+                continue
+            p = os.path.join(base, fn)
+            if not os.path.isfile(p):
+                continue
+            try:
+                st = os.stat(p); mod = int(st.st_mtime * 1000); size = st.st_size
+            except OSError:
+                mod, size = 0, 0
+            out.append({"name": fn, "size": size, "modified": mod})
+    except OSError:
+        pass
+    out.sort(key=lambda s: s["modified"], reverse=True)
+    return out
+
+def _read_shared_style(raw):
+    """Return a master style's text, or None if the name is bad or the file is missing."""
+    safe = _safe_style_name(raw)
+    if not safe:
+        return None
+    p = os.path.join(_shared_styles_dir(), safe)
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception:
+        return None
+
+def _prune_shared_snaps(d):
+    """Keep only the newest SHARED_STYLE_SNAP_KEEP snapshots for one style."""
+    try:
+        snaps = sorted(f for f in os.listdir(d) if f.endswith(".sty.gz"))  # oldest first (name == timestamp)
+        for f in snaps[:-SHARED_STYLE_SNAP_KEEP]:
+            try: os.remove(os.path.join(d, f))
+            except OSError: pass
+    except OSError:
+        pass
+
+def _save_shared_style(raw, content):
+    """Snapshot the previous version (if any), then write the new master.
+    Returns (ok, message, created). 'created' is True when the style did not exist before."""
+    safe = _safe_style_name(raw)
+    if not safe:
+        return (False, "That style name isn't allowed. Use letters, digits, hyphen or underscore.", False)
+    if not isinstance(content, str):
+        return (False, "No style content was provided.", False)
+    if len(content.encode("utf-8")) > SHARED_STYLE_MAX_BYTES:
+        return (False, f"That style file is too large (limit {SHARED_STYLE_MAX_BYTES // 1024} KB).", False)
+    base = _shared_styles_dir()
+    path = os.path.join(base, safe)
+    existed = os.path.isfile(path)
+    if existed:                                   # back up the current version before overwriting
+        try:
+            sid = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+            snap, n = os.path.join(_shared_snap_dir(safe), sid + ".sty.gz"), 1
+            while os.path.exists(snap):
+                snap = os.path.join(_shared_snap_dir(safe), f"{sid}-{n}.sty.gz"); n += 1
+            with open(path, "r", encoding="utf-8") as src, gzip.open(snap, "wt", encoding="utf-8") as dst:
+                dst.write(src.read())
+            _prune_shared_snaps(_shared_snap_dir(safe))
+        except Exception as e:
+            print(f"  ⚠️  shared-style snapshot failed for {safe}: {e}")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+    except Exception as e:
+        return (False, f"Could not save the style file: {e}", False)
+    verb = "created" if not existed else "updated"
+    print(f"  🎨  Shared style {verb}: {safe} ({len(content)} chars)")
+    return (True, f"'{safe}' {verb}.", not existed)
+
 def get_cache_dir(doc_id):
     """Returns the cache directory for a doc_id, creating it if needed."""
     cache_dir = os.path.join(CACHE_BASE, doc_id)
@@ -1009,6 +1127,30 @@ def handle_request():
             else:
                 resp["log"] = "⚠️ Could not build the change-marked PDF — latexdiff may be missing, or the marked-up file didn't compile. Your other PDFs are unaffected."
             return jsonify(resp), 200
+        # ----------------------------------------------------------
+        # SHARED STYLE LIBRARY — list / fetch one / save one
+        # Isolated from compile: these never run pdflatex and never touch a project's
+        # cache or lock. A project still compiles against its own local copy of the style.
+        # ----------------------------------------------------------
+        if task == "shared_styles_list":
+            return jsonify({"status": "success", "styles": _list_shared_styles()}), 200
+
+        if task == "shared_style_get":
+            content = _read_shared_style(data.get("style_name"))
+            if content is None:
+                return jsonify({"status": "error",
+                                "message": "That shared style file was not found."}), 200
+            return jsonify({"status": "success",
+                            "style_name": _safe_style_name(data.get("style_name")),
+                            "content": content}), 200
+
+        if task == "shared_style_save":
+            ok, msg, created = _save_shared_style(data.get("style_name"), data.get("content"))
+            if not ok:
+                return jsonify({"status": "error", "message": msg}), 200
+            return jsonify({"status": "success",
+                            "style_name": _safe_style_name(data.get("style_name")),
+                            "created": created, "message": msg}), 200
         # ----------------------------------------------------------
         # STATUS
         # ----------------------------------------------------------
@@ -1660,9 +1802,11 @@ def run_goo_server():
     print(f"   AI enabled:    {ai_enabled}")
     print(f"   Cache base:    {CACHE_BASE}")
     print(f"   Processing:    {PROCESSING_BASE}")
+    print(f"   Shared styles: {SHARED_STYLES_BASE}")
     print(f"   Auth enabled:  {bool(GOOTEX_SECRET)}")
     os.makedirs(CACHE_BASE, exist_ok=True)
     os.makedirs(PROCESSING_BASE, exist_ok=True)
+    os.makedirs(SHARED_STYLES_BASE, exist_ok=True)
     app.run(host='127.0.0.1', port=port)
 
 if __name__ == "__main__":
