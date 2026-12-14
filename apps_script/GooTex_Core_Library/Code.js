@@ -6,7 +6,7 @@
 **/
 
 /******************************/
-var GOOTEX_CORE_VERSION   = 22;
+var GOOTEX_CORE_VERSION   = 23;
 /******************************/
 
 function getCoreVersion() {return GOOTEX_CORE_VERSION;}
@@ -303,6 +303,60 @@ function _taskChangeTracking(taskName, extra) {
     const result = executeTask(taskName, doc.getName(), text, doc, extra || null);
     if (result) result.doc_name = doc.getName();
     return result;
+  } finally { try { lock.releaseLock(); } catch (e) {} }
+}
+
+/* 🎨 SHARED STYLE LIBRARY (Core 23)
+ * A group-wide suite of .sty masters kept on the VM. These never touch a compile:
+ * a project compiles against its own local copy (a Google Doc named <style>.sty in the
+ * project folder, which buildProjectIndex already reads). taskSharedStylesList /
+ * taskSharedStyleGet / taskSharedStyleSave talk to the server's shared-style jobs;
+ * taskAddStyleToFolder drops a fresh local copy into THIS document's folder. The
+ * requests are light — they send only doc_id + lineage (so the server's lineage check
+ * passes), not the whole document, since the masters don't depend on it. */
+function _sharedStyleRequest(taskName, extra) {
+  const doc = DocumentApp.getActiveDocument();
+  if (!_CONFIG.GOOTEX_SERVER_URL) return { status: "error", message: "❌ SERVER URL MISSING — check Config.gs" };
+  const baseUrl = _CONFIG.GOOTEX_SERVER_URL.endsWith('/') ? _CONFIG.GOOTEX_SERVER_URL : _CONFIG.GOOTEX_SERVER_URL + '/';
+  const payload = { task: taskName, doc_id: doc.getId(), lineage: _lineage(doc) };
+  if (extra) Object.keys(extra).forEach(function(k) { payload[k] = extra[k]; });
+  const headers = { "ngrok-skip-browser-warning": "true", "X-GooTeX-Credential": _CONFIG.GOOTEX_CREDENTIAL || "" };
+  try {
+    const resp = UrlFetchApp.fetch(baseUrl, { "method": "post", "contentType": "application/json",
+      "payload": JSON.stringify(payload), "muteHttpExceptions": true, "headers": headers });
+    try { return JSON.parse(resp.getContentText()); }
+    catch (e) { return { status: "error", message: "Server returned a non-JSON response (HTTP " + resp.getResponseCode() + ")." }; }
+  } catch (e) { return { status: "error", message: "Server unreachable: " + e.message }; }
+}
+function taskSharedStylesList() { return _sharedStyleRequest('shared_styles_list', null); }
+function taskSharedStyleGet(name)  { return _sharedStyleRequest('shared_style_get',  { style_name: name || "" }); }
+function taskSharedStyleSave(name, content) {
+  return _sharedStyleRequest('shared_style_save', { style_name: name || "", content: (content == null ? "" : content) });
+}
+/** Fetch a shared master and drop a fresh LOCAL copy (a Google Doc named <style>.sty) into
+ *  this document's project folder. Refuses to overwrite an existing same-named file. */
+function taskAddStyleToFolder(styleName) {
+  const lock = LockService.getDocumentLock();
+  try { lock.waitLock(30000); } catch (e) { return { status: "error", message: "⚠️ System busy — try again." }; }
+  try {
+    const want = (styleName || "").toString().trim();
+    if (!want) return { status: "error", message: "No style was selected." };
+    const got = _sharedStyleRequest('shared_style_get', { style_name: want });
+    if (!got || got.status !== 'success') return { status: "error", message: (got && got.message) || "Could not fetch that style from the server." };
+    const fileName = got.style_name;                 // server-normalized "<name>.sty"
+    const content  = got.content || "";
+    let folder;
+    try { folder = DriveApp.getFileById(DocumentApp.getActiveDocument().getId()).getParents().next(); }
+    catch (e) { return { status: "error", message: "Could not find this document's folder." }; }
+    if (folder.getFilesByName(fileName).hasNext())
+      return { status: "exists", message: "'" + fileName + "' is already in this folder — left unchanged. Delete or rename it first if you want a fresh copy." };
+    const newDoc = DocumentApp.create(fileName);     // programmatic insert — no smart-quote autoformatting
+    newDoc.getBody().setText(content);
+    newDoc.saveAndClose();
+    const file = DriveApp.getFileById(newDoc.getId());
+    folder.addFile(file);
+    try { DriveApp.getRootFolder().removeFile(file); } catch (e) {}
+    return { status: "success", style_name: fileName, message: "Added '" + fileName + "' to this folder." };
   } finally { try { lock.releaseLock(); } catch (e) {} }
 }
 

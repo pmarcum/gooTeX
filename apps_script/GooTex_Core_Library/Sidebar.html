@@ -235,6 +235,45 @@
     </div>
     <div id="content-snip" class="tab-content">
       <div style="padding: 10px;">
+        <!-- ===== SHARED STYLES (Core 23) ===== -->
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <div style="font-size:11px; color:#e8c85e; font-weight:700; letter-spacing:1px;">SHARED STYLES</div>
+          <div>
+            <button onclick="stNew()" style="background:none; border:none; color:#e8c85e; cursor:pointer; font-size:11px; font-weight:bold; padding:4px;" title="Create a brand-new shared style on the server">+ NEW</button>
+            <button onclick="stRefresh()" style="background:none; border:none; color:#888; cursor:pointer; font-size:13px; padding:4px;" title="Reload the list from the server">↻</button>
+          </div>
+        </div>
+        <div style="font-size:10.5px; color:#888; margin:0 0 7px 0; line-height:1.4;">
+          Shared <code>.sty</code> files kept on the server. <b>Add to folder</b> drops a private copy into this project — that copy is what compiles, so edits to it never affect anyone else.
+        </div>
+        <div id="style-list" style="font-size:12px;">
+          <div style="color:#888; padding:4px 0;">Loading…</div>
+        </div>
+        <!-- editor (hidden until Edit/New) -->
+        <div id="style-editor" style="display:none; margin-top:8px; border:1px solid #3a4a5a; border-radius:5px; padding:8px; background:#1b2530;">
+          <div id="style-editor-title" style="font-size:11px; color:#e8c85e; font-weight:700; margin-bottom:5px;"></div>
+          <input id="style-editor-name" type="text" placeholder="style name (letters, digits, - or _)"
+                 style="display:none; width:100%; box-sizing:border-box; margin-bottom:6px; padding:5px; background:#0f1620; color:#e0e0e0; border:1px solid #3a4a5a; border-radius:4px; font-family:consolas; font-size:12px;">
+          <textarea id="style-editor-text" spellcheck="false" wrap="off"
+                 style="width:100%; box-sizing:border-box; height:260px; padding:6px; background:#0f1620; color:#d4d4d4; border:1px solid #3a4a5a; border-radius:4px; font-family:consolas; font-size:11.5px; line-height:1.35; white-space:pre; overflow:auto; resize:vertical;"></textarea>
+          <div id="style-editor-actions" style="display:flex; gap:6px; margin-top:7px;">
+            <button onclick="stSaveClicked()" style="flex:1; background:#2b3a4a; color:#fff; border:none; border-radius:4px; padding:7px; font-weight:bold; cursor:pointer;">Save to server</button>
+            <button onclick="stCancel()" style="flex:0 0 auto; background:#333; color:#ccc; border:none; border-radius:4px; padding:7px 12px; cursor:pointer;">Cancel</button>
+          </div>
+          <!-- inline "are you sure" (replaces the action row on Save) -->
+          <div id="style-editor-confirm" style="display:none; margin-top:7px;">
+            <div style="background:#3a2a1a; border:1px solid #a86a2a; border-radius:4px; padding:7px; font-size:11px; color:#f0c080; line-height:1.4; margin-bottom:6px;">
+              ⚠️ You are about to change the style file used by <b>all gooTeX users</b>. Existing projects keep their own copies, but anyone who adds a fresh copy after this gets your version. The previous version is backed up on the server.
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button onclick="stSaveConfirmed()" style="flex:1; background:#a83232; color:#fff; border:none; border-radius:4px; padding:7px; font-weight:bold; cursor:pointer;">Yes, save for everyone</button>
+              <button onclick="stSaveCancelConfirm()" style="flex:0 0 auto; background:#333; color:#ccc; border:none; border-radius:4px; padding:7px 12px; cursor:pointer;">No</button>
+            </div>
+          </div>
+        </div>
+        <div id="style-status" style="font-size:11px; margin-top:6px; min-height:14px;"></div>
+        <hr style="border:0; border-top:1px solid #333; margin:14px 0;">
+        <!-- ===== SNIPPETS ===== -->
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
           <div style="font-size:11px; color:#4fc1ff; font-weight:700; letter-spacing:1px;">MY SHORTCUTS</div>
           <button onclick="addCustomSnippet()" style="background:none; border:none; color:#4fc1ff; cursor:pointer; font-size:11px; font-weight:bold; padding:4px;">+ ADD</button>
@@ -348,6 +387,7 @@
       if (!isSuccessState && !systemBusy) updateStatus("");
       if (id === 'worpt') loadWorpt();   // WorPT: lazy-load the plan's tables on tab open
       if (id === 'diffs') ctLoadHistory();   // Diffs: refresh the compile-history list on tab open
+      if (id === 'snip') stInit();   // Snippets: load the shared-style list once on first open
     }
 
     /* === FAIL-SAFE INITIALIZATION === */
@@ -526,6 +566,134 @@
         })
         .withFailureHandler(function(e){ setSystemBusy(false); updateStatus("Error: " + ((e && e.message) || "request failed")); })
         .dispatch('taskMakeDiffRange', ctStart.id, ctStop ? ctStop.id : "");
+    }
+
+    /* ===== SHARED STYLE LIBRARY (Core 23) ===== */
+    var stLoaded = false, stBusy = false, stEditName = null;
+    function stStatus(msg, color) {
+      var el = document.getElementById('style-status');
+      if (el) { el.textContent = msg || ""; el.style.color = color || "#888"; }
+    }
+    function stFmt(ms) {
+      if (!ms) return "";
+      try { return new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); }
+      catch (e) { return ""; }
+    }
+    function stInit() { if (!stLoaded) stRefresh(); }
+    function stRefresh() {
+      document.getElementById('style-list').innerHTML = '<div style="color:#888; padding:4px 0;">Loading…</div>';
+      google.script.run
+        .withSuccessHandler(stRender)
+        .withFailureHandler(function(e){ document.getElementById('style-list').innerHTML =
+          '<div style="color:#e06c6c; padding:4px 0;">Could not reach the server.</div>'; })
+        .dispatch('taskSharedStylesList');
+    }
+    function stRender(res) {
+      stLoaded = true;
+      var box = document.getElementById('style-list');
+      if (!res || res.status !== 'success') {
+        box.innerHTML = '<div style="color:#e06c6c; padding:4px 0;">' +
+          ((res && res.message) ? res.message : 'Could not load the shared styles.') + '</div>';
+        return;
+      }
+      var styles = res.styles || [];
+      if (!styles.length) {
+        box.innerHTML = '<div style="color:#888; padding:4px 0;">No shared styles yet. Use <b>+ NEW</b> to create one.</div>';
+        return;
+      }
+      var html = '';
+      styles.forEach(function(s){
+        var nm = s.name, when = stFmt(s.modified);
+        html += '<div style="display:flex; align-items:center; justify-content:space-between; padding:5px 0; border-bottom:1px solid #2a2a2a;">' +
+          '<div style="min-width:0; margin-right:6px;">' +
+            '<div style="font-family:consolas; color:#e8c85e; font-weight:bold; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">' + nm + '</div>' +
+            (when ? '<div style="font-size:10px; color:#777;">updated ' + when + '</div>' : '') +
+          '</div>' +
+          '<div style="flex:0 0 auto; white-space:nowrap;">' +
+            '<button onclick="stAdd(\'' + nm + '\')" title="Drop a private copy into this project folder" style="background:#2b3a4a; color:#fff; border:none; border-radius:4px; padding:5px 8px; font-size:11px; cursor:pointer; margin-right:4px;">Add to folder</button>' +
+            '<button onclick="stEdit(\'' + nm + '\')" title="Edit the shared master" style="background:#333; color:#ccc; border:none; border-radius:4px; padding:5px 8px; font-size:11px; cursor:pointer;">Edit</button>' +
+          '</div></div>';
+      });
+      box.innerHTML = html;
+    }
+    function stAdd(name) {
+      if (stBusy) return; stBusy = true;
+      stStatus("Adding '" + name + "' to this folder…", "#888");
+      google.script.run
+        .withSuccessHandler(function(r){
+          stBusy = false;
+          if (!r) { stStatus("No response from the server.", "#e06c6c"); return; }
+          if (r.status === 'success') stStatus("✅ " + r.message, "#6fcf6f");
+          else if (r.status === 'exists') stStatus("ℹ️ " + r.message, "#e8c85e");
+          else stStatus("⚠️ " + (r.message || "Could not add the style."), "#e06c6c");
+        })
+        .withFailureHandler(function(e){ stBusy = false; stStatus("Error: " + ((e && e.message) || "request failed"), "#e06c6c"); })
+        .dispatch('taskAddStyleToFolder', name);
+    }
+    function stOpenEditor(title, nameEditable) {
+      document.getElementById('style-editor-title').textContent = title;
+      document.getElementById('style-editor').style.display = 'block';
+      document.getElementById('style-editor-actions').style.display = 'flex';
+      document.getElementById('style-editor-confirm').style.display = 'none';
+      var nameInput = document.getElementById('style-editor-name');
+      nameInput.style.display = nameEditable ? 'block' : 'none';
+    }
+    function stEdit(name) {
+      stStatus("Loading '" + name + "'…", "#888");
+      google.script.run
+        .withSuccessHandler(function(r){
+          if (!r || r.status !== 'success') { stStatus("⚠️ " + ((r && r.message) || "Could not load that style."), "#e06c6c"); return; }
+          stStatus("");
+          stEditName = r.style_name;
+          document.getElementById('style-editor-name').value = r.style_name;
+          document.getElementById('style-editor-text').value = r.content || "";
+          stOpenEditor("Editing master: " + r.style_name, false);
+        })
+        .withFailureHandler(function(e){ stStatus("Error: " + ((e && e.message) || "request failed"), "#e06c6c"); })
+        .dispatch('taskSharedStyleGet', name);
+    }
+    function stNew() {
+      stEditName = null;
+      document.getElementById('style-editor-name').value = "";
+      document.getElementById('style-editor-text').value = "";
+      stOpenEditor("New shared style", true);
+      stStatus("");
+      document.getElementById('style-editor-name').focus();
+    }
+    function stCancel() {
+      document.getElementById('style-editor').style.display = 'none';
+      stEditName = null; stStatus("");
+    }
+    function stSaveClicked() {
+      var name = stEditName || (document.getElementById('style-editor-name').value || "").trim();
+      if (!name) { stStatus("Give the style a name first.", "#e06c6c"); document.getElementById('style-editor-name').focus(); return; }
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name.replace(/\.sty$/i, ''))) {
+        stStatus("Name may use only letters, digits, hyphen or underscore.", "#e06c6c"); return;
+      }
+      document.getElementById('style-editor-actions').style.display = 'none';
+      document.getElementById('style-editor-confirm').style.display = 'block';
+    }
+    function stSaveCancelConfirm() {
+      document.getElementById('style-editor-confirm').style.display = 'none';
+      document.getElementById('style-editor-actions').style.display = 'flex';
+    }
+    function stSaveConfirmed() {
+      if (stBusy) return; stBusy = true;
+      var name = stEditName || (document.getElementById('style-editor-name').value || "").trim();
+      var content = document.getElementById('style-editor-text').value;
+      document.getElementById('style-editor-confirm').style.display = 'none';
+      stStatus("Saving '" + name + "' to the server…", "#888");
+      google.script.run
+        .withSuccessHandler(function(r){
+          stBusy = false;
+          document.getElementById('style-editor-actions').style.display = 'flex';
+          if (!r || r.status !== 'success') { stStatus("⚠️ " + ((r && r.message) || "Could not save."), "#e06c6c"); return; }
+          stStatus("✅ " + r.message, "#6fcf6f");
+          stCancel();
+          stRefresh();
+        })
+        .withFailureHandler(function(e){ stBusy = false; document.getElementById('style-editor-actions').style.display = 'flex'; stStatus("Error: " + ((e && e.message) || "request failed"), "#e06c6c"); })
+        .dispatch('taskSharedStyleSave', name, content);
     }
 
     function attemptOpenPdf(docName) {
