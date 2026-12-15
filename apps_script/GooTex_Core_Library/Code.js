@@ -6,7 +6,7 @@
 **/
 
 /******************************/
-var GOOTEX_CORE_VERSION   = 23;
+var GOOTEX_CORE_VERSION   = 24;
 /******************************/
 
 function getCoreVersion() {return GOOTEX_CORE_VERSION;}
@@ -332,6 +332,10 @@ function taskSharedStylesList() { return _sharedStyleRequest('shared_styles_list
 function taskSharedStyleGet(name)  { return _sharedStyleRequest('shared_style_get',  { style_name: name || "" }); }
 function taskSharedStyleSave(name, content) {
   return _sharedStyleRequest('shared_style_save', { style_name: name || "", content: (content == null ? "" : content) });
+}
+function taskSharedStyleDelete(name)       { return _sharedStyleRequest('shared_style_delete', { style_name: name || "" }); }
+function taskSharedStyleRename(name, newName) {
+  return _sharedStyleRequest('shared_style_rename', { style_name: name || "", new_name: newName || "" });
 }
 /** Fetch a shared master and drop a fresh LOCAL copy (a Google Doc named <style>.sty) into
  *  this document's project folder. Refuses to overwrite an existing same-named file. */

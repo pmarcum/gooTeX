@@ -270,6 +270,22 @@
               <button onclick="stSaveCancelConfirm()" style="flex:0 0 auto; background:#333; color:#ccc; border:none; border-radius:4px; padding:7px 12px; cursor:pointer;">No</button>
             </div>
           </div>
+          <!-- manage (rename / delete) — only when editing an existing master -->
+          <div id="style-editor-manage" style="display:none; margin-top:10px; border-top:1px solid #333; padding-top:9px;">
+            <div style="display:flex; gap:6px; align-items:center; margin-bottom:8px;">
+              <input id="style-rename-input" type="text" placeholder="rename to…"
+                     style="flex:1; min-width:0; box-sizing:border-box; padding:5px; background:#0f1620; color:#e0e0e0; border:1px solid #3a4a5a; border-radius:4px; font-family:consolas; font-size:12px;">
+              <button onclick="stRename()" style="flex:0 0 auto; background:#2b3a4a; color:#fff; border:none; border-radius:4px; padding:6px 11px; cursor:pointer;">Rename</button>
+            </div>
+            <button onclick="stDeleteClicked()" style="width:100%; background:#4a2626; color:#e0a0a0; border:1px solid #6a3030; border-radius:4px; padding:6px; cursor:pointer;">Delete this style</button>
+            <div id="style-delete-confirm" style="display:none; margin-top:7px;">
+              <div id="style-delete-msg" style="background:#3a1a1a; border:1px solid #a83232; border-radius:4px; padding:7px; font-size:11px; color:#f0b0b0; line-height:1.4; margin-bottom:6px;"></div>
+              <div style="display:flex; gap:6px;">
+                <button onclick="stDeleteConfirmed()" style="flex:1; background:#a83232; color:#fff; border:none; border-radius:4px; padding:7px; font-weight:bold; cursor:pointer;">Yes, delete it</button>
+                <button onclick="stDeleteCancel()" style="flex:0 0 auto; background:#333; color:#ccc; border:none; border-radius:4px; padding:7px 12px; cursor:pointer;">No</button>
+              </div>
+            </div>
+          </div>
         </div>
         <div id="style-status" style="font-size:11px; margin-top:6px; min-height:14px;"></div>
         <hr style="border:0; border-top:1px solid #333; margin:14px 0;">
@@ -635,8 +651,11 @@
       document.getElementById('style-editor').style.display = 'block';
       document.getElementById('style-editor-actions').style.display = 'flex';
       document.getElementById('style-editor-confirm').style.display = 'none';
-      var nameInput = document.getElementById('style-editor-name');
-      nameInput.style.display = nameEditable ? 'block' : 'none';
+      document.getElementById('style-editor-name').style.display = nameEditable ? 'block' : 'none';
+      // rename/delete only make sense on an existing master (Edit, not New)
+      document.getElementById('style-editor-manage').style.display = nameEditable ? 'none' : 'block';
+      document.getElementById('style-delete-confirm').style.display = 'none';
+      document.getElementById('style-rename-input').value = '';
     }
     function stEdit(name) {
       stStatus("Loading '" + name + "'…", "#888");
@@ -694,6 +713,52 @@
         })
         .withFailureHandler(function(e){ stBusy = false; document.getElementById('style-editor-actions').style.display = 'flex'; stStatus("Error: " + ((e && e.message) || "request failed"), "#e06c6c"); })
         .dispatch('taskSharedStyleSave', name, content);
+    }
+    function stRename() {
+      if (stBusy || !stEditName) return;
+      var newName = (document.getElementById('style-rename-input').value || "").trim();
+      if (!newName) { stStatus("Type a new name first.", "#e06c6c"); return; }
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(newName.replace(/\.sty$/i, ''))) {
+        stStatus("Name may use only letters, digits, hyphen or underscore.", "#e06c6c"); return;
+      }
+      stBusy = true; stStatus("Renaming…", "#888");
+      google.script.run
+        .withSuccessHandler(function(r){
+          stBusy = false;
+          if (!r || r.status !== 'success') { stStatus("⚠️ " + ((r && r.message) || "Could not rename."), "#e06c6c"); return; }
+          stEditName = r.style_name;
+          document.getElementById('style-editor-title').textContent = "Editing master: " + r.style_name;
+          document.getElementById('style-editor-name').value = r.style_name;
+          document.getElementById('style-rename-input').value = '';
+          stStatus("✅ " + r.message, "#6fcf6f");
+          stRefresh();
+        })
+        .withFailureHandler(function(e){ stBusy = false; stStatus("Error: " + ((e && e.message) || "request failed"), "#e06c6c"); })
+        .dispatch('taskSharedStyleRename', stEditName, newName);
+    }
+    function stDeleteClicked() {
+      if (!stEditName) return;
+      document.getElementById('style-delete-msg').innerHTML =
+        "Delete <b>" + stEditName + "</b> from the server for good? This can't be undone here. Existing project copies are unaffected.";
+      document.getElementById('style-delete-confirm').style.display = 'block';
+    }
+    function stDeleteCancel() { document.getElementById('style-delete-confirm').style.display = 'none'; }
+    function stDeleteConfirmed() {
+      if (stBusy || !stEditName) return;
+      stBusy = true;
+      document.getElementById('style-delete-confirm').style.display = 'none';
+      stStatus("Deleting '" + stEditName + "'…", "#888");
+      google.script.run
+        .withSuccessHandler(function(r){
+          stBusy = false;
+          if (!r || r.status !== 'success') { stStatus("⚠️ " + ((r && r.message) || "Could not delete."), "#e06c6c"); return; }
+          var msg = r.message;
+          stCancel();
+          stStatus("🗑️ " + msg, "#e8c85e");
+          stRefresh();
+        })
+        .withFailureHandler(function(e){ stBusy = false; stStatus("Error: " + ((e && e.message) || "request failed"), "#e06c6c"); })
+        .dispatch('taskSharedStyleDelete', stEditName);
     }
 
     function attemptOpenPdf(docName) {

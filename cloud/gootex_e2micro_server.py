@@ -526,6 +526,55 @@ def _save_shared_style(raw, content):
     print(f"  🎨  Shared style {verb}: {safe} ({len(content)} chars)")
     return (True, f"'{safe}' {verb}.", not existed)
 
+def _delete_shared_style(raw):
+    """Permanently remove a master and its version history. Returns (ok, message).
+    Existing project copies are untouched — they live in each project folder, not here."""
+    safe = _safe_style_name(raw)
+    if not safe:
+        return (False, "That style name isn't allowed.")
+    base = _shared_styles_dir()
+    path = os.path.join(base, safe)
+    if not os.path.isfile(path):
+        return (False, "That shared style file was not found.")
+    try:
+        os.remove(path)
+    except Exception as e:
+        return (False, f"Could not delete the style file: {e}")
+    snapdir = os.path.join(base, SHARED_SNAP_DIRNAME, safe)   # drop its version history too
+    if os.path.isdir(snapdir):
+        try: shutil.rmtree(snapdir)
+        except Exception as e: print(f"  ⚠️  could not remove snapshots for {safe}: {e}")
+    print(f"  🗑️  Shared style deleted: {safe}")
+    return (True, f"'{safe}' deleted.")
+
+def _rename_shared_style(raw_old, raw_new):
+    """Rename a master, carrying its version history along. Refuses to overwrite an
+    existing name. Returns (ok, message, new_name)."""
+    src = _safe_style_name(raw_old)
+    dst = _safe_style_name(raw_new)
+    if not src or not dst:
+        return (False, "That style name isn't allowed. Use letters, digits, hyphen or underscore.", None)
+    base = _shared_styles_dir()
+    src_path = os.path.join(base, src)
+    dst_path = os.path.join(base, dst)
+    if not os.path.isfile(src_path):
+        return (False, "That shared style file was not found.", None)
+    if src == dst:
+        return (False, f"'{dst}' is already its name.", None)
+    if os.path.isfile(dst_path):
+        return (False, f"'{dst}' already exists — rename refused so it isn't overwritten.", None)
+    try:
+        os.rename(src_path, dst_path)
+    except Exception as e:
+        return (False, f"Could not rename the style file: {e}", None)
+    src_snap = os.path.join(base, SHARED_SNAP_DIRNAME, src)   # carry the version history across
+    dst_snap = os.path.join(base, SHARED_SNAP_DIRNAME, dst)
+    if os.path.isdir(src_snap) and not os.path.exists(dst_snap):
+        try: os.rename(src_snap, dst_snap)
+        except Exception as e: print(f"  ⚠️  could not move snapshots {src}→{dst}: {e}")
+    print(f"  ✏️  Shared style renamed: {src} → {dst}")
+    return (True, f"Renamed to '{dst}'.", dst)
+
 def get_cache_dir(doc_id):
     """Returns the cache directory for a doc_id, creating it if needed."""
     cache_dir = os.path.join(CACHE_BASE, doc_id)
@@ -1151,6 +1200,16 @@ def handle_request():
             return jsonify({"status": "success",
                             "style_name": _safe_style_name(data.get("style_name")),
                             "created": created, "message": msg}), 200
+
+        if task == "shared_style_delete":
+            ok, msg = _delete_shared_style(data.get("style_name"))
+            return jsonify({"status": "success" if ok else "error", "message": msg}), 200
+
+        if task == "shared_style_rename":
+            ok, msg, new_name = _rename_shared_style(data.get("style_name"), data.get("new_name"))
+            if not ok:
+                return jsonify({"status": "error", "message": msg}), 200
+            return jsonify({"status": "success", "style_name": new_name, "message": msg}), 200
         # ----------------------------------------------------------
         # STATUS
         # ----------------------------------------------------------
